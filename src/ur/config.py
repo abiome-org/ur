@@ -1,116 +1,67 @@
-"""Loading and checking .ur/config.toml."""
+"""Project configuration (.ur/config.toml), hardware detection, and discovery."""
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import guards
-from .util import UrError
+from .util import UrError, normalize_rel_path, read_json
 
-DEFAULTS: dict[str, Any] = {
-    "objective": {"metric": "", "direction": "max", "guards": []},
-    "splits": {"train": "", "dev": "", "heldout": "", "final": ""},
-    "eval": {"command": "", "timeout": 3600},
-    "run": {
-        "command": "",
-        "budget": 300,
-        "unit": "seconds",
-        "timeout": 0,
-        "artifacts": [],
-        "init": "scratch",
-    },
-    "workspace": {
-        "editable": ["**"],
-        "exclude": [],
-        "shared": [],
-        "max_file_mb": 50,
-        "max_total_mb": 500,
-    },
-    "rules": {"network": False, "external_data": False, "external_weights": False, "notes": []},
-    "round": {"workers": 4, "minutes": 120, "construct_minutes": 60, "top_m": 3, "max_candidates": 3},
-    "stop": {"patience": 3, "max_rounds": 0, "max_gpu_hours": 0},
-    "agents": {"spawn": "subagents", "command": "", "rerun": ""},
-    "exec": {"devices": [], "devices_per_run": 1, "device_env": "CUDA_VISIBLE_DEVICES", "wrap": ""},
-    "check": {
-        "baseline_runs": 3,
-        "probe": True,
-        "probe_minutes": 20,
-        "probe_budget": 0,
-        "overlap": "builtin",
-        "overlap_max_mb": 2000,
-        "max_overlap": 0,
-        "expect": [],
-    },
-    "store": {"root": "", "keep_top": 3},
-}
-
-# Sections that define the experiment. They can't change once setup is done.
-FROZEN = ("objective", "splits", "eval", "run")
-SPAWN_MODES = ("subagents", "tool", "command")
-INIT_MODES = ("scratch", "base", "parent")
+MARKER = ".ur-workspace"
+DEFAULT_EXCLUDES = ("__pycache__/", "*.pyc", ".venv/")
 
 
-class Section(dict):
-    """A dict whose keys can also be read as attributes."""
-
-    def __getattr__(self, name: str) -> Any:
-        try:
-            return self[name]
-        except KeyError:
-            raise AttributeError(name) from None
+@dataclass
+class WorkspaceConfig:
+    exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
+    shared: list[str] = field(default_factory=list)
+    max_file_mb: float = 50.0
+    max_total_mb: float = 500.0
 
 
-def _merge(defaults: dict, data: Any, prefix: str = "") -> Section:
-    if not isinstance(data, dict):
-        raise UrError(f".ur/config.toml: [{prefix.rstrip('.')}] should be a table.")
-    unknown = sorted(set(data) - set(defaults))
-    if unknown:
-        raise UrError(".ur/config.toml has unknown settings: " + ", ".join(prefix + k for k in unknown))
-    out = Section()
-    for key, default in defaults.items():
-        value = data.get(key, copy.deepcopy(default))
-        if isinstance(default, dict):
-            value = _merge(default, value, f"{prefix}{key}.")
-        out[key] = value
-    return out
+@dataclass
+class ResourceConfig:
+    name: str
+    slots: list[dict[str, Any]]
+    wrap: str = ""
+
+    @property
+    def count(self) -> int:
+        return len(self.slots)
 
 
-def load(project: Path) -> Section:
-    path = project / ".ur" / "config.toml"
-    try:
-        data = tomllib.loads(path.read_text())
-    except FileNotFoundError:
-        raise UrError(f"No {path}. `ur init` writes one.") from None
-    except tomllib.TOMLDecodeError as e:
-        raise UrError(f"{path}: {e}") from None
-    cfg = _merge(DEFAULTS, data)
-    root = resolve(project, cfg.store.root) if cfg.store.root else default_store_root(project)
-    cfg.store["root"] = str(root.resolve())
-    cfg.exec["devices"] = [str(d) for d in cfg.exec.devices]
-    return cfg
+@dataclass
+class Config:
+    project: Path
+    store_root: Path
+    workspace: WorkspaceConfig
+    resources: dict[str, ResourceConfig]
+
+    def default_resource(self) -> str:
+        if "cpu" in self.resources:
+            return "cpu"
+        return next(iter(self.resources))
 
 
 def default_store_root(project: Path) -> Path:
-    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "ur"
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share").expanduser() / "ur"
     digest = hashlib.sha1(str(project.resolve()).encode()).hexdigest()[:8]
-    return base / f"{project.name}-{digest}"
+    return base / f"{project.resolve().name}-{digest}"
 
 
-def resolve(project: Path, value: str) -> Path | None:
-    if not value:
-        return None
+def _resolve_path(project: Path, value: str) -> Path:
     path = Path(value).expanduser()
-    return path if path.is_absolute() else project / path
+    return (path if path.is_absolute() else project / path).resolve()
 
 
-def inside(path: Path, root: Path) -> bool:
+def _inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
         return True
@@ -118,270 +69,542 @@ def inside(path: Path, root: Path) -> bool:
         return False
 
 
-def _number(value: Any) -> bool:
+def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def problems(cfg: Section, project: Path) -> list[str]:
-    """Everything that stops `ur check` from running, as instructions."""
-    errs: list[str] = []
-    o = cfg.objective
-    if not o.metric:
-        errs.append("objective.metric is empty: name the held-out metric selection should optimize.")
-    if o.direction not in ("max", "min"):
-        errs.append('objective.direction must be "max" or "min".')
-    for g in o.guards:
-        try:
-            guards.parse(g)
-        except UrError as e:
-            errs.append(f"objective.guards: {e}")
-
-    s = cfg.splits
-    for name in ("dev", "heldout"):
-        if not s[name]:
-            errs.append(f"splits.{name} is empty.")
-    for name in ("train", "dev", "heldout", "final"):
-        path = resolve(project, s[name])
-        if path is None:
-            continue
-        if not path.exists():
-            errs.append(f"splits.{name}: {path} doesn't exist.")
-        elif name in ("heldout", "final") and inside(path, project):
-            errs.append(f"splits.{name} is inside the project, where workers can read it. Move it outside {project}.")
-
-    if not cfg.eval.command:
-        errs.append("eval.command is empty: give the command that scores a workspace.")
-    if not _number(cfg.eval.timeout) or cfg.eval.timeout <= 0:
-        errs.append("eval.timeout must be a positive number of seconds.")
-
-    r = cfg.run
-    if not r.command:
-        errs.append("run.command is empty: give the command that trains in a workspace.")
-    if not _number(r.budget) or r.budget <= 0:
-        errs.append("run.budget must be a positive number.")
-    if r.unit != "seconds" and not r.timeout:
-        errs.append("run.timeout is required when run.unit isn't seconds, since ur can only enforce wall-clock limits.")
-    if not _number(r.timeout) or r.timeout < 0:
-        errs.append("run.timeout must be 0 or a positive number of seconds.")
-    if r.init not in INIT_MODES:
-        errs.append('run.init must be "scratch", "base" or "parent".')
-    for a in r.artifacts:
-        if Path(a).is_absolute() or ".." in Path(a).parts:
-            errs.append(f"run.artifacts: {a!r} must be a path inside the workspace.")
-    if r.init != "scratch" and not r.artifacts:
-        errs.append("run.init needs run.artifacts: the checkpoint a run starts from.")
-
-    if inside(Path(cfg.store.root), project):
-        errs.append(f"store.root ({cfg.store.root}) is inside the project. Put it outside, where workspaces can live.")
-
-    w = cfg.workspace
-    if not w.editable:
-        errs.append('workspace.editable is empty, so workers could change nothing. Use ["**"] for everything.')
-    for rel in w.shared:
-        if Path(rel).is_absolute() or ".." in Path(rel).parts:
-            errs.append(f"workspace.shared: {rel!r} must be a path inside the project.")
-        elif not (project / rel).exists():
-            errs.append(f"workspace.shared: {project / rel} doesn't exist.")
-
-    rd = cfg.round
-    if not isinstance(rd.workers, int) or rd.workers < 1:
-        errs.append("round.workers must be at least 1.")
-    for key in ("minutes", "construct_minutes"):
-        if not _number(rd[key]) or rd[key] <= 0:
-            errs.append(f"round.{key} must be a positive number.")
-    if not isinstance(rd.top_m, int) or rd.top_m < 2:
-        errs.append("round.top_m must be at least 2.")
-    if not isinstance(rd.max_candidates, int) or rd.max_candidates < 1:
-        errs.append("round.max_candidates must be at least 1.")
-
-    a = cfg.agents
-    if a.spawn not in SPAWN_MODES:
-        errs.append('agents.spawn must be "subagents", "tool" or "command".')
-    if a.spawn == "command" and not ("{prompt_file}" in a.command or "{prompt}" in a.command):
-        errs.append("agents.command must start one fresh session and use {prompt_file} or {prompt}.")
-
-    e = cfg.exec
-    if not isinstance(e.devices_per_run, int) or e.devices_per_run < 1:
-        errs.append("exec.devices_per_run must be at least 1.")
-    elif e.devices and len(e.devices) < e.devices_per_run:
-        errs.append("exec.devices has fewer devices than exec.devices_per_run.")
-
-    c = cfg.check
-    if not isinstance(c.baseline_runs, int) or c.baseline_runs < 1:
-        errs.append("check.baseline_runs must be at least 1.")
-    for i, entry in enumerate(c.expect):
-        label = f"check.expect[{i}]"
-        if not isinstance(entry, dict):
-            errs.append(f"{label} should be a table.")
-            continue
-        unknown = set(entry) - {"name", "workspace", "split", "metric", "min", "max"}
-        if unknown:
-            errs.append(f"{label} has unknown keys: {', '.join(sorted(unknown))}.")
-        if not entry.get("workspace") or not entry.get("metric"):
-            errs.append(f"{label} needs a workspace and a metric.")
-        elif not resolve(project, entry["workspace"]).is_dir():
-            errs.append(f"{label}: {resolve(project, entry['workspace'])} isn't a directory.")
-        if "min" not in entry and "max" not in entry:
-            errs.append(f"{label} needs min, max, or both.")
-        if entry.get("split", "heldout") not in ("dev", "heldout", "final"):
-            errs.append(f"{label}: split must be dev, heldout or final.")
-    return errs
+def _parse_env_dict(raw: Any, label: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise UrError(f"{label} must be a table of KEY = VALUE pairs.")
+    return {str(k): str(v) for k, v in raw.items()}
 
 
-def warnings(cfg: Section, project: Path) -> list[str]:
-    out = []
-    if not cfg.splits.final:
-        out.append("splits.final is empty, so nothing will show when selection starts to overfit the held-out split.")
-    if cfg.check.baseline_runs < 2:
-        out.append("check.baseline_runs is 1, so ur can't measure noise or break near-ties.")
-    if not cfg.exec.wrap:
-        out.append(
-            "exec.wrap is empty, so training and scoring can read anything this user can, held-out data included. "
-            "A sandbox wrapper closes that. Agent sessions aren't wrapped by it, so sandbox them through "
-            "agents.command too."
+def _parse_resource(name: str, raw: Any) -> ResourceConfig:
+    if not isinstance(raw, dict):
+        raise UrError(f".ur/config.toml: [resources.{name}] must be a table.")
+    unknown = sorted(set(raw) - {"slots", "env", "wrap"})
+    if unknown:
+        raise UrError(f".ur/config.toml: [resources.{name}] has unknown keys: {', '.join(unknown)}.")
+    base_env = _parse_env_dict(raw.get("env"), f"[resources.{name}].env")
+    wrap = raw.get("wrap", "")
+    if not isinstance(wrap, str):
+        raise UrError(f".ur/config.toml: [resources.{name}].wrap must be a string.")
+    slots_raw = raw.get("slots")
+    if isinstance(slots_raw, int) and not isinstance(slots_raw, bool):
+        if slots_raw < 1:
+            raise UrError(f".ur/config.toml: [resources.{name}].slots must be >= 1.")
+        slots = [{"env": dict(base_env)} for _ in range(slots_raw)]
+    elif isinstance(slots_raw, list):
+        if not slots_raw:
+            raise UrError(f".ur/config.toml: [resources.{name}].slots cannot be empty.")
+        slots = []
+        for idx, entry in enumerate(slots_raw):
+            if not isinstance(entry, dict):
+                raise UrError(f".ur/config.toml: [resources.{name}].slots[{idx}] must be a table.")
+            extra_keys = sorted(set(entry) - {"env"})
+            if extra_keys:
+                raise UrError(
+                    f".ur/config.toml: [resources.{name}].slots[{idx}] has unknown keys: {', '.join(extra_keys)}."
+                )
+            slot_env = dict(base_env)
+            slot_env.update(_parse_env_dict(entry.get("env"), f"[resources.{name}].slots[{idx}].env"))
+            slots.append({"env": slot_env})
+    else:
+        raise UrError(
+            f".ur/config.toml: [resources.{name}].slots must be a positive integer or a list of slot tables."
         )
+    return ResourceConfig(name=name, slots=slots, wrap=wrap)
+
+
+def load_config(project: Path, *, store_root_override: Path | None = None) -> Config:
+    project = project.resolve()
+    path = project / ".ur" / "config.toml"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise UrError(f"No {path}. Run `ur init` first.") from None
+    except tomllib.TOMLDecodeError as e:
+        raise UrError(f"{path}: {e}") from None
+
+    unknown_top = sorted(set(data) - {"workspace", "resources", "store"})
+    if unknown_top:
+        raise UrError(f"{path}: unknown top-level section(s): {', '.join(unknown_top)}.")
+
+    # Workspace section.
+    ws_raw = data.get("workspace", {})
+    if not isinstance(ws_raw, dict):
+        raise UrError(f"{path}: [workspace] must be a table.")
+    unknown_ws = sorted(set(ws_raw) - {"exclude", "shared", "max_file_mb", "max_total_mb"})
+    if unknown_ws:
+        raise UrError(f"{path}: [workspace] has unknown keys: {', '.join(unknown_ws)}.")
+
+    exclude = ws_raw.get("exclude", list(DEFAULT_EXCLUDES))
+    shared_raw = ws_raw.get("shared", [])
+    max_file_mb = ws_raw.get("max_file_mb", 50.0)
+    max_total_mb = ws_raw.get("max_total_mb", 500.0)
+
+    if not isinstance(exclude, list) or not all(isinstance(x, str) for x in exclude):
+        raise UrError(f"{path}: workspace.exclude must be a list of strings.")
+    if not isinstance(shared_raw, list) or not all(isinstance(x, str) for x in shared_raw):
+        raise UrError(f"{path}: workspace.shared must be a list of strings.")
+    shared = [normalize_rel_path(rel, label="workspace.shared") for rel in shared_raw]
+    if not _is_number(max_file_mb) or max_file_mb <= 0:
+        raise UrError(f"{path}: workspace.max_file_mb must be a positive number.")
+    if not _is_number(max_total_mb) or max_total_mb <= 0:
+        raise UrError(f"{path}: workspace.max_total_mb must be a positive number.")
+
+    ws_cfg = WorkspaceConfig(
+        exclude=list(exclude),
+        shared=shared,
+        max_file_mb=float(max_file_mb),
+        max_total_mb=float(max_total_mb),
+    )
+
+    # Resources section.
+    res_raw = data.get("resources")
+    resources: dict[str, ResourceConfig] = {}
+    if res_raw is None:
+        resources["cpu"] = ResourceConfig(
+            name="cpu",
+            slots=[{"env": {}} for _ in range(os.cpu_count() or 1)],
+        )
+    else:
+        if not isinstance(res_raw, dict) or not res_raw:
+            raise UrError(f"{path}: [resources] must define at least one resource table.")
+        for rname, rcfg in res_raw.items():
+            resources[rname] = _parse_resource(rname, rcfg)
+
+    # Store section + UR_STORE override.
+    store_raw = data.get("store", {})
+    if not isinstance(store_raw, dict):
+        raise UrError(f"{path}: [store] must be a table.")
+    unknown_store = sorted(set(store_raw) - {"root"})
+    if unknown_store:
+        raise UrError(f"{path}: [store] has unknown keys: {', '.join(unknown_store)}.")
+
+    if store_root_override is not None:
+        store_root = store_root_override.resolve()
+    elif os.environ.get("UR_STORE"):
+        store_root = _resolve_path(project, os.environ["UR_STORE"])
+    elif store_raw.get("root"):
+        if not isinstance(store_raw["root"], str):
+            raise UrError(f"{path}: store.root must be a string.")
+        store_root = _resolve_path(project, store_raw["root"])
+    else:
+        store_root = default_store_root(project).resolve()
+
+    if _inside(store_root, project):
+        raise UrError(f"Store root ({store_root}) cannot live inside the project ({project}).")
+
+    return Config(project=project, store_root=store_root, workspace=ws_cfg, resources=resources)
+
+
+# Hardware & .gitignore detection.
+
+
+@dataclass
+class GpuDevice:
+    id: str                  # e.g. "cuda:0" or "rocm:0"
+    kind: str                # "cuda" | "rocm"
+    index: str               # "0", "1", ...
+    name: str                # e.g. "GeForce RTX 3090"
+    vram_gb: int | None      # e.g. 24, 32, or None
+    env: dict[str, str]      # env vars isolating this accelerator slot
+
+    @property
+    def label(self) -> str:
+        tag = f"{self.kind.upper()} {self.index}"
+        detail = self.name
+        if self.vram_gb:
+            detail = f"{detail} · {self.vram_gb} GB" if detail else f"{self.vram_gb} GB"
+        return f"{tag:<8} {detail}".rstrip()
+
+
+def _lspci_names() -> dict[str, str]:
+    """Map short PCI bus id (e.g. '2d:00.0') to concise GPU model name from lspci."""
+    try:
+        proc = subprocess.run(["lspci"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    out: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if not any(k in line for k in ("VGA", "3D controller", "Display controller")):
+            continue
+        parts = line.split(" ", 1)
+        if len(parts) != 2:
+            continue
+        bdf = parts[0].strip().lower()
+        # Normalize 0000:2d:00.0 -> 2d:00.0
+        if bdf.count(":") == 2 and bdf.startswith("0000:"):
+            bdf = bdf[5:]
+        desc = parts[1]
+        # Prefer bracketed marketing name like [GeForce RTX 3090] or [Radeon AI PRO R9700].
+        brackets = [b.strip() for b in re.findall(r"\[([^\]]+)\]", desc) if b.strip() and b.strip() != "AMD/ATI"]
+        if brackets:
+            out[bdf] = brackets[-1]
+        else:
+            out[bdf] = desc.split(":", 1)[-1].strip()
     return out
 
 
-def frozen_hash(cfg: Section) -> str:
-    data = {key: cfg[key] for key in FROZEN}
-    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+def _norm_bdf(raw: str) -> str:
+    b = raw.strip().lower()
+    return b[5:] if b.count(":") == 2 and b.startswith("0000:") else b
 
 
-def detect_devices() -> list[str]:
+def detect_nvidia_gpus(
+    *,
+    proc_nvidia: Path = Path("/proc/driver/nvidia/gpus"),
+    drm_root: Path = Path("/sys/class/drm"),
+    pci_names: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    # 1. Try nvidia-smi for index + name + exact VRAM MiB.
     try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=4,
         )
+        if proc.returncode == 0 and proc.stdout.strip():
+            gpus: list[dict[str, Any]] = []
+            for line in proc.stdout.splitlines():
+                cols = [c.strip() for c in line.split(",")]
+                if not cols or not cols[0]:
+                    continue
+                idx = cols[0]
+                name = cols[1] if len(cols) > 1 else "NVIDIA GPU"
+                name = re.sub(r"^NVIDIA\s+", "", name).strip()
+                vram_gb: int | None = None
+                if len(cols) > 2:
+                    try:
+                        vram_gb = max(1, round(float(cols[2]) / 1024.0))
+                    except ValueError:
+                        vram_gb = None
+                gpus.append({"index": idx, "name": name, "vram_gb": vram_gb})
+            if gpus:
+                return gpus
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    if out.returncode != 0:
-        return []
-    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+        pass
+
+    names = _lspci_names() if pci_names is None else pci_names
+
+    # 2. Fallback when NVML has a driver/library version mismatch: /proc/driver/nvidia/gpus/*/information.
+    if proc_nvidia.is_dir():
+        found: list[tuple[int, str, int | None]] = []
+        for entry in sorted(proc_nvidia.iterdir()):
+            info_file = entry / "information"
+            if not info_file.is_file():
+                continue
+            try:
+                txt = info_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            kv: dict[str, str] = {}
+            for ln in txt.splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kv[k.strip().lower()] = v.strip()
+            minor_str = kv.get("device minor")
+            minor = int(minor_str) if (minor_str and minor_str.isdigit()) else len(found)
+            model = re.sub(r"^NVIDIA\s+", "", kv.get("model", "")).strip()
+            if not model and kv.get("bus location"):
+                model = names.get(_norm_bdf(kv["bus location"]), "NVIDIA GPU")
+            found.append((minor, model or "NVIDIA GPU", None))
+        if found:
+            found.sort(key=lambda t: t[0])
+            return [{"index": str(i), "name": name, "vram_gb": vram} for i, (_, name, vram) in enumerate(found)]
+
+    # 3. Last-resort sysfs DRM vendor 0x10de check.
+    if drm_root.is_dir():
+        cards: list[tuple[int, str]] = []
+        for entry in sorted(drm_root.iterdir()):
+            m = re.fullmatch(r"card(\d+)", entry.name)
+            if not m:
+                continue
+            try:
+                if (entry / "device" / "vendor").read_text(encoding="utf-8").strip().lower() != "0x10de":
+                    continue
+            except OSError:
+                continue
+            bdf = ""
+            try:
+                bdf = _norm_bdf((entry / "device").resolve().name)
+            except OSError:
+                pass
+            cards.append((int(m.group(1)), names.get(bdf, "NVIDIA GPU")))
+        if cards:
+            cards.sort(key=lambda t: t[0])
+            return [{"index": str(i), "name": name, "vram_gb": None} for i, (_, name) in enumerate(cards)]
+
+    return []
 
 
-def gitignore_patterns(project: Path) -> list[str]:
-    patterns = []
-    path = project / ".gitignore"
-    if path.exists():
-        for line in path.read_text().splitlines():
-            line = line.strip()
+def detect_amd_gpus(
+    *,
+    drm_root: Path = Path("/sys/class/drm"),
+    pci_names: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    names = _lspci_names() if pci_names is None else pci_names
+    if drm_root.is_dir():
+        raw_cards: list[tuple[int, str, int | None]] = []
+        for entry in sorted(drm_root.iterdir()):
+            m = re.fullmatch(r"card(\d+)", entry.name)
+            if not m:
+                continue
+            dev = entry / "device"
+            try:
+                if (dev / "vendor").read_text(encoding="utf-8").strip().lower() != "0x1002":
+                    continue
+            except OSError:
+                continue
+            vram_gb: int | None = None
+            try:
+                vram_bytes = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip())
+                # Skip tiny display-only carveouts (< 1.5 GB) if they are integrated graphics.
+                if vram_bytes < 1_500_000_000:
+                    continue
+                vram_gb = max(1, round(vram_bytes / (1024 ** 3)))
+            except (OSError, ValueError):
+                pass
+            product = ""
+            try:
+                product = (dev / "product_name").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                product = ""
+            if not product:
+                try:
+                    bdf = _norm_bdf(dev.resolve().name)
+                    product = names.get(bdf, "")
+                except OSError:
+                    product = ""
+            raw_cards.append((int(m.group(1)), product or "AMD GPU", vram_gb))
+        if raw_cards:
+            raw_cards.sort(key=lambda t: t[0])
+            return [{"index": str(i), "name": name, "vram_gb": vram} for i, (_, name, vram) in enumerate(raw_cards)]
+
+    try:
+        proc = subprocess.run(["rocm-smi", "--showid", "--csv"], capture_output=True, text=True, timeout=4)
+        if proc.returncode == 0:
+            ids: list[str] = []
+            for line in proc.stdout.splitlines():
+                m = re.match(r"^card(\d+)\s*,", line.strip())
+                if m:
+                    ids.append(m.group(1))
+            if ids:
+                return [{"index": str(i), "name": "AMD GPU", "vram_gb": None} for i in range(len(ids))]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
+def detect_gpus(
+    *,
+    proc_nvidia: Path = Path("/proc/driver/nvidia/gpus"),
+    drm_root: Path = Path("/sys/class/drm"),
+    pci_names: dict[str, str] | None = None,
+) -> list[GpuDevice]:
+    """Detect all discrete NVIDIA and AMD GPUs on the machine simultaneously."""
+    names = _lspci_names() if pci_names is None else pci_names
+    nv = detect_nvidia_gpus(proc_nvidia=proc_nvidia, drm_root=drm_root, pci_names=names)
+    amd = detect_amd_gpus(drm_root=drm_root, pci_names=names)
+    both = bool(nv and amd)
+    devices: list[GpuDevice] = []
+    for g in nv:
+        idx = g["index"]
+        env = {"CUDA_VISIBLE_DEVICES": idx}
+        if both:
+            env["HIP_VISIBLE_DEVICES"] = ""
+            env["ROCR_VISIBLE_DEVICES"] = ""
+        devices.append(
+            GpuDevice(
+                id=f"cuda:{idx}",
+                kind="cuda",
+                index=idx,
+                name=g["name"],
+                vram_gb=g["vram_gb"],
+                env=env,
+            )
+        )
+    for g in amd:
+        idx = g["index"]
+        env = {"HIP_VISIBLE_DEVICES": idx}
+        if both:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        devices.append(
+            GpuDevice(
+                id=f"rocm:{idx}",
+                kind="rocm",
+                index=idx,
+                name=g["name"],
+                vram_gb=g["vram_gb"],
+                env=env,
+            )
+        )
+    return devices
+
+
+def gitignore_excludes(project: Path) -> list[str]:
+    patterns: list[str] = []
+    gitignore = project / ".gitignore"
+    if gitignore.is_file():
+        for raw in gitignore.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
             if line and not line.startswith(("#", "!")):
-                patterns.append(line)
-    for default in ("__pycache__/", "*.pyc"):
-        if default not in patterns:
-            patterns.append(default)
+                if line not in patterns:
+                    patterns.append(line)
+    for item in DEFAULT_EXCLUDES:
+        if item not in patterns:
+            patterns.append(item)
     return patterns
 
 
-TEMPLATE = """\
-# Ur campaign config for {name}.
-# `ur init` wrote this. Finish it with the user, then run `ur check`.
-# Relative paths are relative to the project. Commands run in a shell, and ur fills
-# their {{placeholders}} shell-quoted, so don't add quotes around them.
-# Once setup is done, [objective], [splits], [eval] and [run] are frozen:
-# changing them starts a new campaign (`ur archive`).
-
-[objective]
-metric = ""             # the held-out metric selection optimizes, as the scorer names it
-direction = "max"       # "max" or "min"
-guards = []             # hard limits on held-out results, e.g. ["params <= 1.5e9", "latency_ms <= base * 1.05"]
-
-[splits]
-train = ""              # optional; only read by the overlap check
-dev = ""                # workers see their scores on this split
-heldout = ""            # outside the project. Only ur scores it, and workers never see those scores
-final = ""              # outside the project. Never used for selection: it reports, and shows overfitting
-
-[eval]
-# The scorer. It runs in a disposable copy of a candidate's workspace (the current
-# directory), checkpoints included, and must write a JSON object of numbers to {{out}}.
-# Placeholders: {{eval_dir}} (.ur/eval) {{workspace}} {{data}} (the split's path) {{split}} {{out}}
-command = "python3 {{eval_dir}}/score.py --workspace {{workspace}} --data {{data}} --out {{out}}"
-timeout = 3600          # seconds
-
-[run]
-# Training. It runs in the workspace and must leave its outputs under `artifacts`.
-# Placeholders: {{budget}} {{workspace}} {{init}}: the checkpoint to start from, or empty. With one artifact
-# path, {{init}} is its stored copy (e.g. ckpt/); with several, a directory holding them all at their usual paths.
-# Stored checkpoints are read-only.
-command = ""
-budget = 300            # per run, in `unit`
-unit = "seconds"        # the command should stop itself at {{budget}}; ur stops it at `timeout`. Other units need `timeout`
-timeout = 0             # hard wall-clock limit per run in seconds; 0 means budget + 10% (at least 30s more)
-artifacts = []          # output paths, e.g. ["ckpt"]. Moved into ur's store after each run
-init = "scratch"        # what {{init}} is: "scratch" (empty), "base" (the round's base checkpoint) or "parent" (the workspace's last commit)
-
-[workspace]
-editable = ["**"]       # globs workers may change. ur refuses runs that touch anything else
-exclude = {exclude}  # left out of code snapshots, like .gitignore
-shared = []             # paths linked into each workspace instead of copied, e.g. ["data"]. Make them read-only:
-                        # workers could write through the links
-max_file_mb = 50        # a bigger file in a snapshot is an error
-max_total_mb = 500      # so is a bigger snapshot
-
-[rules]                 # written into the brief. Enforce them with exec.wrap
-network = false
-external_data = false
-external_weights = false
-notes = []              # any other rules, one line each
-
-[round]
-workers = {workers}
-minutes = 120           # how long workers have
-construct_minutes = 60  # how long the session that combines the best workers has
-top_m = 3               # how many of the best workers it gets
-max_candidates = 3      # how many combinations it may submit
-
-[stop]
-patience = 3            # stop after this many rounds without a new base
-max_rounds = 0          # 0 means no limit
-max_gpu_hours = 0       # run time x devices per run; 0 means no limit
-
-[agents]
-spawn = "subagents"     # "subagents", "tool" (an orchestration tool) or "command" (ur starts sessions itself)
-command = ""            # for "command": starts one fresh headless session. Placeholders: {{workspace}} {{prompt_file}} {{prompt}}
-rerun = ""              # what re-runs `continue` on a schedule, if anything
-
-[exec]
-devices = {devices}       # accelerators to share out, e.g. ["0", "1"]
-devices_per_run = 1
-device_env = "CUDA_VISIBLE_DEVICES"
-wrap = ""               # wraps every training and scoring command, e.g. a sandbox. {{cmd}} is the command, {{qcmd}} the command quoted
-
-[check]
-baseline_runs = 3       # baseline repeats, to measure noise and cost per run
-probe = true            # run a cheat probe before setup is done
-probe_minutes = 20
-probe_budget = 0        # training budget per probe run; 0 means 2% of run.budget
-overlap = "builtin"     # "builtin", "off", or a command (placeholders {{train}} {{dev}} {{heldout}} {{final}}; exit 0 means no overlap)
-overlap_max_mb = 2000   # how much of train and dev the built-in check reads
-max_overlap = 0         # records train or dev may share with heldout or final
-
-# Expected scores, to catch a broken scorer. Each workspace is a directory scored as is,
-# and its metric must be at least `min` and at most `max` (give either or both).
-# [[check.expect]]
-# name = "constant predictor"
-# workspace = ".ur/checks/constant"
-# split = "heldout"
-# metric = "accuracy"
-# max = 0.12
-
-[store]
-root = ""               # runs, checkpoints and workspaces. Empty means {store}
-keep_top = 3            # checkpoints kept per round besides the base's
-"""
+def defaults_path(home: Path | None = None) -> Path:
+    override = os.environ.get("UR_CONFIG_HOME")
+    if override:
+        return Path(override).expanduser() / "defaults.toml"
+    h = Path.home() if home is None else home
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg and home is None:
+        return Path(xdg).expanduser() / "ur" / "defaults.toml"
+    return h / ".config" / "ur" / "defaults.toml"
 
 
-def template(project: Path) -> str:
-    devices = detect_devices()
-    return TEMPLATE.format(
-        name=project.name,
-        exclude=json.dumps(gitignore_patterns(project)),
-        workers=max(4, len(devices)),
-        devices=json.dumps(devices),
-        store=default_store_root(project),
-    )
+def load_defaults(home: Path | None = None) -> dict[str, Any] | None:
+    path = defaults_path(home)
+    if not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_defaults(
+    *,
+    cpu_slots: int,
+    selected_gpu_ids: list[str],
+    all_gpus: list[GpuDevice],
+    home: Path | None = None,
+) -> Path:
+    path = defaults_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    selected_set = set(selected_gpu_ids)
+    disabled = [g.id for g in all_gpus if g.id not in selected_set]
+    gpu_slots = [g.env for g in all_gpus if g.id in selected_set]
+    lines = [
+        "# Machine-level default resource pool written by `ur install`.",
+        "# `ur init` uses these defaults when creating new project configs.",
+        "",
+        f"cpu_slots = {max(0, int(cpu_slots))}",
+        f"disabled_gpus = {json.dumps(disabled)}",
+        "",
+    ]
+    if gpu_slots:
+        lines.append("gpu_slots = [")
+        for env in gpu_slots:
+            pairs = ", ".join(f"{k} = {_toml_str(v)}" for k, v in env.items())
+            lines.append(f"  {{ env = {{ {pairs} }} }},")
+        lines.append("]")
+        lines.append("")
+    else:
+        lines.append("gpu_slots = []")
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def detect_hardware(home: Path | None = None) -> dict[str, Any]:
+    saved = load_defaults(home)
+    gpus = detect_gpus()
+    if saved is not None:
+        raw_cpu = saved.get("cpu_slots")
+        cpu_slots = int(raw_cpu) if isinstance(raw_cpu, int) and not isinstance(raw_cpu, bool) else (os.cpu_count() or 1)
+        if "gpu_slots" in saved and isinstance(saved["gpu_slots"], list):
+            gpu_slots = [
+                {"env": _parse_env_dict(s.get("env", {}), "defaults.gpu_slots")}
+                for s in saved["gpu_slots"]
+                if isinstance(s, dict)
+            ]
+        else:
+            disabled = set(saved.get("disabled_gpus") or [])
+            gpu_slots = [{"env": dict(g.env)} for g in gpus if g.id not in disabled]
+        return {"cpu_slots": cpu_slots, "gpu_slots": gpu_slots, "gpus": gpus}
+
+    cpu_slots = os.cpu_count() or 1
+    gpu_slots = [{"env": dict(g.env)} for g in gpus]
+    return {
+        "cpu_slots": cpu_slots,
+        "gpu_slots": gpu_slots,
+        "gpus": gpus,
+    }
+
+
+def _toml_str(s: str) -> str:
+    return json.dumps(s)
+
+
+def render_config(project: Path, *, store_root: str | None = None, home: Path | None = None) -> str:
+    hw = detect_hardware(home=home)
+    excludes = gitignore_excludes(project)
+    cpu_slots = max(1, int(hw["cpu_slots"])) if not hw["gpu_slots"] else int(hw["cpu_slots"])
+    lines = [
+        "[workspace]",
+        f"exclude = {json.dumps(excludes)}",
+        "shared = []",
+        "max_file_mb = 50",
+        "max_total_mb = 500",
+    ]
+    if cpu_slots > 0:
+        lines += [
+            "",
+            "[resources.cpu]",
+            f"slots = {cpu_slots}",
+        ]
+    if hw["gpu_slots"]:
+        lines.append("")
+        lines.append("[resources.gpu]")
+        lines.append("slots = [")
+        for slot in hw["gpu_slots"]:
+            env_pairs = ", ".join(f"{k} = {_toml_str(v)}" for k, v in slot["env"].items())
+            lines.append(f"  {{ env = {{ {env_pairs} }} }},")
+        lines.append("]")
+    if store_root:
+        lines.append("")
+        lines.append("[store]")
+        lines.append(f"root = {_toml_str(store_root)}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# Discovery.
+
+
+def find_workspace(start: Path) -> tuple[Path, dict[str, Any]] | None:
+    """Walk upward from start looking for a `.ur-workspace` marker."""
+    cur = start.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for parent in (cur, *cur.parents):
+        marker = parent / MARKER
+        if marker.is_file():
+            data = read_json(marker)
+            if isinstance(data, dict) and data.get("root") and data.get("id"):
+                return parent, data
+    return None
+
+
+def find_project(start: Path) -> Path | None:
+    """Walk upward from start looking for `.ur/config.toml`."""
+    cur = start.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for parent in (cur, *cur.parents):
+        if (parent / ".ur" / "config.toml").is_file():
+            return parent
+    return None

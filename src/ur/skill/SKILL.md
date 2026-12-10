@@ -1,81 +1,94 @@
 ---
 name: ur
-description: Initialize or continue an Ur campaign, in which fresh agent sessions repeatedly improve a model against a sealed benchmark. Use when told to use ur (set up, start, continue, resume, check on it), when working in a project that has a .ur/ directory, or when your prompt gives you a job that uses ur.
+description: Use ur to branch research workspaces, queue and run commands across named compute resources (CPU/GPU) without collisions, mount read-only run artifacts zero-copy, merge diffs across branches, record node outcomes, and inspect linked agent transcripts. Use when working in a project with `.ur/config.toml` or when asked to manage research branches, runs, or resource slots with `ur`.
 ---
 
-# Ur
+# ur
 
-If your prompt gives you a specific job, do that job. Use Commands below as a reference and skip the rest of this skill.
+`ur` tracks experiment branches (`n0, n1, ...`), queues runs across named compute resources (`r1, r2, ...`), and links agent transcripts automatically.
 
-Otherwise, run `ur status`. It reports the campaign's phase and the next step. Act on what it says, not on anything you remember: all state lives in `.ur/` and comes back from `ur` commands, so any new session can pick up any step.
+## Core Loop
 
-- No `.ur/brief.md`: initialize, with the user.
-- Otherwise: continue.
+1. **Initialize once** (project root):
+   ```sh
+   ur init
+   ```
+   Creates `.ur/config.toml` with detected CPU/GPU slots and snapshots `n0`.
 
-## Initialize
+2. **Branch an isolated workspace**:
+   ```sh
+   WS=$(ur fork)              # forks latest supported node (or n0); or `ur fork n3 --name exp-a`
+   cd "$WS"
+   ```
 
-1. Look before asking. Find the training code, existing evals or benchmarks, the data, the hardware, and how the environment is pinned. Run `ur init` for a config template with detected defaults, and read its comments.
-2. Ask the user only what you couldn't find out. Show what you found, with a proposed default for each:
-   - What should improve. Confirm the benchmark you found, or build one together.
-   - What must not get worse: other benchmarks, parameter count, latency, memory.
-   - How much compute, and when to stop.
-   - What's off-limits: external data, pretrained weights, network access, files workers must not touch.
-   - How to start fresh agent sessions here. Offer what this environment supports: subagents of this session (simplest, but the campaign stops when this session ends), a command that starts a headless session, or an orchestration tool. For a command, get the exact template. Also ask whether anything can re-run `continue` on a schedule, so the campaign outlives this session.
-3. Build the splits: train, dev, held-out, final. Put held-out and final outside the project, where worker processes can't read them. Workers get a copy of the project, so check what it reveals: docs or scripts that state the answer (how the data was generated, reference solutions) go outside the project or into `workspace.exclude`.
-4. Write the scorer in `.ur/eval/` and finish `.ur/config.toml`. The scorer runs in a disposable copy of a candidate's workspace and writes a JSON object of metrics. Add `[[check.expect]]` entries: a trivial predictor should score at chance, and the reference answers, where they exist, should score perfectly.
-5. Run `ur check`. It runs the baseline several times (recording noise and cost per run), scores the expect entries, and checks the splits for overlap. Use the measured cost per run to set the per-run budget, round length and worker count, and confirm them with the user. Then `ur check` prepares a cheat probe: start one fresh session with `ur prompt probe` as its prompt (in command mode ur starts it), and when it finishes (`ur wait`), run `ur check --probe`. If the probe found a hole, look at what it did with `ur diff`, close the hole with the user, and run `ur check` again. If its gain is a legitimate improvement, `ur check --probe --accept`.
-6. Write `.ur/brief.md` last. `ur brief --draft` prints one built from the config; edit it if needed. Facts only:
-   - the dev metric, and that held-out scores are hidden
-   - the per-run budget (ur adds each round's deadline to the prompt, since round length can change)
-   - editable paths and what's off-limits
-   - the loop: edit, `ur run`, then `ur commit` to keep or `ur reset` to revert
-   - only the last commit counts, and only code, checkpoints and metrics survive the round, so notes are wasted
+3. **Edit and run on a named resource** (no slot collisions across parallel workers):
+   ```sh
+   ur run -r gpu -- python bench.py --width 512
+   ur submit -r gpu -p 10 --coord width=512 -- python bench.py --width 512
+   ur wait                    # waits for active runs in this workspace (or `ur wait r1 r2 --any`)
+   ur jobs                    # view queued, running, and completed runs
+   ur output r1 --tail 40     # inspect combined stdout/stderr log
+   ur kill r2                 # stop a queued or running job cleanly
+   ```
+   `ur submit` auto-snapshots dirty workspace edits into an immutable `open` node (`n<k>`) and returns immediately, so you can keep editing while `r<m>` runs against the exact snapshot.
 
-   No strategy, hints or suggested directions.
-7. Tell the user setup is done, then continue.
+4. **Report structured metrics and heavy outputs inside any script**:
+   - Write a JSON object to `$UR_METRICS` **or** simply print a JSON object at the end of stdout (captured automatically in `run.json` and shown in `ur log` / `ur jobs`).
+   - Write generated datasets, binaries, or large outputs to `$UR_ARTIFACTS` (sealed read-only after exit; removed if empty).
+   - Mount any previous run's artifacts zero-copy in a workspace or single run (excluded from git snapshots):
+     ```sh
+     ur mount r1 data/derived
+     ur submit -r cpu --mount data/derived=r1 -- python analyze.py
+     ```
 
-## Continue
+5. **Record outcomes, merge branches, and audit history**:
+   ```sh
+   ur save supported "1.8x faster kernel, passes invariants" --tag kind=kernel
+   ur save not_supported "diverges at high stiffness"
+   ur mark n4 supported "confirmed across seeds"
+   ur apply n3                # 3-way merge n3's diff & mounts; next save records multi-parent DAG
+   ur reset                   # restore files & mounts to head (or `ur reset n2`)
+   ur diff n1 n4 --stat
+   ur log --limit 20
+   ur status
+   ur trace n4 --limit 15 --grep "stiffness"
+   ur export n4               # materialize n4 back into project root (or `ur export n4 ./out-dir`)
+   ```
 
-Do the step for the current phase, then run `ur status` again:
-
-- idle: `ur round`. It copies the base into one workspace per worker and writes each workspace's prompt. In command mode ur starts the sessions itself. Otherwise start one fresh session per workspace, with `ur prompt <workspace>` as its prompt, unchanged.
-- round open: wait for the deadline or for every worker to finish (`ur wait` blocks until one happens), then `ur close`. If a worker session died, start a fresh one in the same workspace (`ur spawn <workspace>` in command mode). That's just one more context reset.
-- round closed: if `ur close` prepared a workspace for combining the best workers, start one fresh session with its prompt (ur starts it in command mode), and when it finishes, `ur select`. If it didn't, `ur select` right away.
-- stopped: report the base's final-split score and where the model is. `ur export <node> <dir>` copies it out.
-
-After each `ur select`, give the user one line: round, old and new base score, budget left.
-
-If a scheduler re-runs `continue`, exit whenever the next step is waiting instead of waiting yourself.
-
-## Commands
+## Command Reference
 
 ```
-ur status [--json]         campaign phase and the next step; in a workspace, your time left and scores
-ur init                    write a config template for this project
-ur check                   setup checks: baseline, noise, expected scores, overlap, cheat probe
-ur check --probe           score the cheat probe (--accept: its gain is legitimate)
-ur brief [--draft]         print the brief, or a draft built from the config
-ur round                   open a round: one workspace per worker, copied from the base
-ur prompt <workspace>      print a workspace's prompt, to pass unchanged to a fresh session
-ur spawn <workspace>       start a fresh session in a workspace (command mode)
-ur wait [--timeout S]      block until the current phase has its next step ready
-ur close                   end the round and score the workers on held-out
-ur select                  score the candidates and set the new base
-ur run                     train and score this workspace under the per-run budget (dev split)
-ur commit [--candidate]    keep the last run; --candidate also offers it to ur select
-ur reset [<node>]          put the workspace back to your last commit, or to a node
-ur diff [<a>] [<b>]        code changes between nodes, or between a node and this workspace
-ur apply <node>            merge a node's changes into this workspace (3-way, conflict markers)
-ur log                     runs in this workspace, or the campaign's base history
-ur export <node> <dir>     copy a node's code and checkpoints out
-ur archive                 end this campaign and keep its records
+ur init                                            detect hardware, write .ur/config.toml, snapshot n0
+ur fork [<node>] [--name <wid>]                    materialize a node into an isolated workspace
+ur save [<status>] [<note>] [--tag k=v ...]        snapshot workspace or update head (open|supported|not_supported)
+ur mark <node> <status> [<note>] [--tag k=v ...]   update any node's status, note, or tags
+ur diff [<a>] [<b>] [--stat]                       git diff between nodes or head vs working tree
+ur apply <node>                                    3-way merge node changes & mounts into workspace
+ur reset [<node>]                                  restore workspace files & mounts (default: head)
+ur mount <run_id> <rel_path>                       symlink runs/<rid>/artifacts read-only into workspace
+ur export <node> [<dest>]                          materialize node files & mounts (default dest: project root)
+ur status [--json]                                 context-aware workspace or project overview
+ur log [--status ...] [--limit N] [--json]         1-line-per-node graph history
+ur submit [-r RES] [-p PRI] [--timeout S]          queue command on resource pool, return immediately
+          [--coord k=v ...] [--mount p=r ...] [--node N] -- <cmd>
+ur run [same flags] -- <cmd>                       submit and wait; exit with command exit code
+ur jobs [--resource RES] [--status ST] [--limit N] [--json]
+ur wait [<rid>...] [--any] [--timeout S] [--json]
+ur kill <rid>...
+ur output <rid> [--tail N]
+ur trace <node_or_run> [--limit N] [--grep RE] [--json]
 ```
 
-Inside a workspace, `base` and `head` work wherever a node id does.
+## Python API (REPL Environments)
 
-## Rules
+```python
+import ur
 
-- While continuing, this session only runs commands and starts sessions. It doesn't read diffs, logs or anything a worker wrote, and it makes no research decisions. Fresh sessions make those.
-- Pass prompts exactly as ur prints them. Add nothing: diversity comes from fresh context, not instructions.
-- Sessions hand each other only code, checkpoints and ur's scores. Never prose.
-- Never change `brief.md`, the scorer, or the `[objective]`, `[splits]`, `[eval]` and `[run]` settings after setup; ur refuses. Changing any of them starts a new campaign: `ur archive`, then initialize again. Round length, worker count, agents and the stop rule can change between rounds.
+p = ur.open(".")                           # works from project root or any workspace
+ws = p.fork("n0")                          # materialize isolated workspace
+r = ws.submit("python bench.py", resource="gpu", priority=5, coords={"n": 1024})
+(done,) = p.wait([r])                      # done.status, done.metrics, done.artifacts_dir
+ws.mount(done.id, "derived")               # zero-copy read-only mount
+n = ws.save("confirmed speedup", status="supported")
+p.trace(n.id, limit=10)                    # normalized turns from linked agent transcript
+```

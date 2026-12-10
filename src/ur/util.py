@@ -5,8 +5,8 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import fcntl
-import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -30,26 +30,75 @@ def clock(ts: float) -> str:
     return _dt.datetime.fromtimestamp(ts).strftime("%H:%M")
 
 
-def human_duration(seconds: float) -> str:
-    seconds = max(0, int(round(seconds)))
+def human_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    if seconds < 0:
+        seconds = 0.0
+    if seconds < 10:
+        return f"{seconds:.2f}s"
     if seconds < 60:
-        return f"{seconds}s"
-    minutes, secs = divmod(seconds, 60)
+        return f"{seconds:.1f}s"
+    whole = int(round(seconds))
+    minutes, secs = divmod(whole, 60)
     if minutes < 60:
         return f"{minutes}m{secs:02d}s" if minutes < 10 else f"{minutes}m"
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h{minutes:02d}m"
 
 
-def fmt_num(value: float | None) -> str:
-    return "n/a" if value is None else f"{value:.4g}"
+def fmt_num(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    return str(value)
+
+
+_INT_RE = re.compile(r"^[+-]?(?:0|[1-9]\d*)$")
+
+
+def auto_cast(raw: str) -> Any:
+    """Cast CLI string values to bool, int, float, or str."""
+    low = raw.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if _INT_RE.match(raw):
+        return int(raw)
+    try:
+        val = float(raw)
+    except ValueError:
+        return raw
+    if math.isfinite(val):
+        return val
+    return raw
+
+
+def parse_kv(items: Iterable[str], *, cast: bool = True, flag: str = "option") -> dict[str, Any]:
+    """Parse repeatable `k=v` CLI arguments."""
+    out: dict[str, Any] = {}
+    for raw in items:
+        if "=" not in raw:
+            raise UrError(f"{flag} expects KEY=VALUE, got {raw!r}.")
+        key, val = raw.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise UrError(f"{flag} key cannot be empty in {raw!r}.")
+        out[key] = auto_cast(val) if cast else val
+    return out
 
 
 def read_json(path: Path, default: Any = None) -> Any:
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError):
         return default
 
 
@@ -58,7 +107,7 @@ def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True)
             f.write("\n")
         os.replace(tmp, path)
@@ -72,35 +121,12 @@ def write_json(path: Path, data: Any) -> None:
 def locked(path: Path) -> Iterator[None]:
     """An exclusive advisory lock on path, held for the with-block."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def hash_dir(root: Path) -> dict[str, str]:
-    """sha256 of every file under root, keyed by relative path (bytecode caches skipped)."""
-    out: dict[str, str] = {}
-    if not root.is_dir():
-        return out
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-        for name in sorted(filenames):
-            if name.endswith(".pyc"):
-                continue
-            path = Path(dirpath) / name
-            out[path.relative_to(root).as_posix()] = sha256_file(path)
-    return out
 
 
 def remove_path(path: Path) -> None:
@@ -141,9 +167,10 @@ def make_writable(path: Path) -> None:
 
 def force_rmtree(path: Path) -> None:
     """rmtree that also removes read-only trees."""
-    if not path.exists() or path.is_symlink():
-        if path.is_symlink():
-            path.unlink()
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
         return
     for dirpath, _, _ in os.walk(path):
         with contextlib.suppress(OSError):
@@ -151,29 +178,50 @@ def force_rmtree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-_PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
-
-
-def fill(template: str, **values: Any) -> str:
-    """Fill {name} placeholders with shell-quoted values. Other braces are left alone."""
-
-    def sub(match: re.Match[str]) -> str:
-        key = match.group(1)
-        if key not in values:
-            return match.group(0)
-        value = values[key]
-        return shlex.quote("" if value is None else str(value))
-
-    return _PLACEHOLDER.sub(sub, template)
-
-
 def wrap_command(wrap: str, cmd: str) -> str:
-    """Put cmd inside the exec.wrap template: {cmd} as is, {qcmd} shell-quoted."""
+    """Put cmd inside a shell wrapper template: {cmd} raw, {qcmd} shell-quoted."""
     if not wrap:
         return cmd
     if "{cmd}" not in wrap and "{qcmd}" not in wrap:
         return f"{wrap} {cmd}"
     return wrap.replace("{qcmd}", shlex.quote(cmd)).replace("{cmd}", cmd)
+
+
+def normalize_rel_path(raw: str, *, label: str = "path") -> str:
+    """Normalize and validate a relative path inside a workspace/project."""
+    s = raw.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.rstrip("/")
+    if not s or s == ".":
+        raise UrError(f"{label} cannot be empty.")
+    p = Path(s)
+    if p.is_absolute() or ".." in p.parts:
+        raise UrError(f"{label} ({raw!r}) must be a relative path inside the workspace.")
+    if p.parts[0] in (".ur", ".git", ".ur-workspace"):
+        raise UrError(f"{label} ({raw!r}) cannot target reserved path {p.parts[0]!r}.")
+    return p.as_posix()
+
+
+_WS_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_workspace_name(name: str) -> str:
+    if not _WS_NAME_RE.match(name) or name in (".", ".."):
+        raise UrError(
+            f"Invalid workspace name {name!r}: use letters, digits, '.', '_' or '-' (starting with a letter or digit)."
+        )
+    return name
+
+
+_ID_PARTS_RE = re.compile(r"^([a-zA-Z]+)(\d+)$")
+
+
+def id_sort_key(item_id: str) -> tuple[str, int, str]:
+    m = _ID_PARTS_RE.match(item_id)
+    if m:
+        return (m.group(1), int(m.group(2)), item_id)
+    return ("~", 0, item_id)
 
 
 def _glob_regex(pattern: str) -> str:
@@ -259,7 +307,7 @@ def list_files(root: Path, matcher: PathMatcher) -> list[str]:
             if matcher.match(rel, True):
                 continue
             if (Path(dirpath) / name).is_symlink():
-                out.append(rel)  # a link to a directory is stored as the link itself
+                out.append(rel)
                 continue
             keep.append(name)
         dirnames[:] = sorted(keep)
