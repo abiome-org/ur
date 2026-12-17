@@ -303,3 +303,209 @@ root = {json.dumps(str(custom_store))}
     assert proj.node(n1.id).status == "open"
     assert proj.node(n1.id).note == "updated note"
 
+
+def test_direct_root_and_git_worktree_checkouts_share_store_and_ws_management(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Let default_store_root resolve via git_common_root (unset UR_STORE, use temp XDG_DATA_HOME).
+    monkeypatch.delenv("UR_STORE", raising=False)
+    xdg_data = tmp_path / "xdg_data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@localhost"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "tester"], cwd=repo, check=True)
+    (repo / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+    (repo / "other.py").write_text("X = 0\n", encoding="utf-8")
+    write_custom_config(
+        repo,
+        """
+[workspace]
+exclude = ["__pycache__/"]
+shared = []
+
+[resources.cpu]
+slots = 2
+""".strip()
+        + "\n",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    proj = ur.init(repo)
+    assert proj.store.root.parent == (xdg_data / "ur").resolve()
+
+    # Direct `ur run` from project root auto-snapshots dirty edits without needing `ur fork`!
+    (repo / "app.py").write_text("VAL = 42\n", encoding="utf-8")
+    res = run_cli(
+        ["run", "-r", "cpu", "--", "python3", "-c", "import app; print(f'UR_METRIC: val={app.VAL}')"],
+        cwd=repo,
+        check=True,
+    )
+    assert "n1" in res.stdout and "val=42" in res.stdout
+
+    # Direct `ur save -m` updates root checkout head metadata cleanly.
+    save_res = run_cli(["save", "supported", "-m", "root direct edit"], cwd=repo, check=True)
+    assert "n1" in save_res.stdout and "supported" in save_res.stdout
+    assert proj.node("n1").note == "root direct edit"
+
+    # Path-filtered `ur diff n0 n1 -- app.py` works cleanly.
+    diff_out = run_cli(["diff", "n0", "n1", "--", "app.py"], cwd=repo, check=True).stdout
+    assert "+VAL = 42" in diff_out
+
+    # Create a real git worktree: must automatically share the SAME external store & pool!
+    wt = tmp_path / "repo-wt"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "exp-wt", str(wt)], cwd=repo, check=True)
+    wt_proj = ur.open(wt)
+    assert wt_proj.store.root == proj.store.root
+
+    (wt / "app.py").write_text("VAL = 99\n", encoding="utf-8")
+    wt_res = run_cli(
+        ["run", "-r", "cpu", "--", "python3", "-c", "import app; print(f'UR_METRIC: val={app.VAL}')"],
+        cwd=wt,
+        check=True,
+    )
+    assert "val=99" in wt_res.stdout
+    # Worktree and project root keep distinct checkout heads!
+    assert proj.checkout(repo).head == "n1"
+    assert wt_proj.checkout(wt).head == "n2"
+
+    # Workspace lifecycle: `ur ws list` and `ur ws rm --all-clean`.
+    ws = proj.fork("n1", name="temp-branch")
+    ws_list = run_cli(["ws", "list"], cwd=repo, check=True).stdout
+    assert "temp-branch" in ws_list
+    run_cli(["ws", "rm", "--all-clean"], cwd=repo, check=True)
+    assert not ws.path.exists()
+    assert proj.workspaces() == []
+
+    # `ur log --branch n2` and aliases (`nodes`, `list`).
+    branch_out = run_cli(["nodes", "--branch", "n2"], cwd=repo, check=True).stdout
+    assert "n0" in branch_out and "n2" in branch_out
+
+
+def test_frontier_invariants_inversions_pulse_and_gc(
+    tmp_path: Path, isolated_store: Path
+) -> None:
+    proj_dir = tmp_path / "sci"
+    proj_dir.mkdir()
+    (proj_dir / "model.py").write_text("SCORE = 0.50\nHEAD_PARAMS = 0\n", encoding="utf-8")
+    (proj_dir / "check_pure.py").write_text(
+        "import sys, model\nsys.exit(0 if model.HEAD_PARAMS == 0 else 1)\n",
+        encoding="utf-8",
+    )
+    write_custom_config(
+        proj_dir,
+        """
+[workspace]
+exclude = ["__pycache__/"]
+shared = []
+
+[resources.cpu]
+slots = 2
+
+[objective]
+metrics = { score = "max", latency_ms = "min" }
+primary = "score"
+scale_coord = "scale"
+scale_order = ["xs", "s", "m"]
+
+[invariants]
+bounds = ["require head_params == 0", "latency_ms <= 500"]
+checks = [
+  { name = "pure_model", cmd = "python3 check_pure.py", timeout = 10, on_save = true },
+]
+
+[telemetry]
+plateau_runs = 4
+plateau_nodes = 3
+open_node_warn = 3
+""".strip()
+        + "\n",
+    )
+    proj = ur.init(proj_dir)
+    co = proj.checkout()
+
+    # Baseline on n0.
+    r0 = co.run(
+        "python3 -c \"import json, os; "
+        "open(os.environ['UR_ARTIFACTS'] + '/base.bin', 'wb').write(b'0' * 4096); "
+        "open(os.environ['UR_METRICS'], 'w').write(json.dumps({'score': 0.50, 'latency_ms': 120, 'head_params': 0}))\"",
+        kind="baseline",
+    )
+    assert r0.status == "ok"
+
+    # Valid improved candidate n1 (supported).
+    (proj_dir / "model.py").write_text("SCORE = 0.72\nHEAD_PARAMS = 0\n", encoding="utf-8")
+    r1 = co.run(
+        "python3 -c \"import json, os; "
+        "open(os.environ['UR_ARTIFACTS'] + '/good.bin', 'wb').write(b'1' * 8192); "
+        "open(os.environ['UR_METRICS'], 'w').write(json.dumps({'score': 0.72, 'latency_ms': 90, 'head_params': 0}))\"",
+        coords={"scale": "xs"},
+    )
+    assert r1.invariants is not None and r1.invariants["ok"] is True
+    n1 = co.save("valid improvement", status="supported")
+    assert n1.checks is not None and n1.checks["ok"] is True
+
+    # Scaling inversion on n1: scale=m scores LOWER than scale=xs!
+    co.run(
+        "python3 -c \"import json, os; "
+        "open(os.environ['UR_METRICS'], 'w').write(json.dumps({'score': 0.61, 'latency_ms': 140, 'head_params': 0}))\"",
+        coords={"scale": "m"},
+    )
+    # Control inversion on n1: control beats candidate!
+    co.run(
+        "python3 -c \"import json, os; "
+        "open(os.environ['UR_METRICS'], 'w').write(json.dumps({'score': 0.80, 'latency_ms': 80, 'head_params': 0}))\"",
+        kind="control",
+    )
+
+    # Shortcut candidate n2: higher score (0.95) BUT violates `head_params == 0` AND `pure_model` check!
+    (proj_dir / "model.py").write_text("SCORE = 0.95\nHEAD_PARAMS = 21\n", encoding="utf-8")
+    r_bad = co.run(
+        "python3 -c \"import json, os; "
+        "open(os.environ['UR_ARTIFACTS'] + '/junk.bin', 'wb').write(b'9' * 16384); "
+        "open(os.environ['UR_METRICS'], 'w').write(json.dumps({'score': 0.95, 'latency_ms': 50, 'head_params': 21}))\"",
+    )
+    assert r_bad.invariants is not None and r_bad.invariants["ok"] is False
+    # `ur check` returns exit 1 on failing invariant check.
+    chk_proc = run_cli(["check"], cwd=proj_dir)
+    assert chk_proc.returncode == 1
+    assert "pure_model" in chk_proc.stdout
+
+    # Frontier must EXCLUDE shortcut n2 and keep n1 as valid Pareto top, AND flag both inversions!
+    fr_json = json.loads(run_cli(["frontier", "--json"], cwd=proj_dir, check=True).stdout)
+    assert [e["node"] for e in fr_json["frontier"]] == [n1.id]
+    assert any(ex["node"] == r_bad.node for ex in fr_json["excluded_invalid"])
+    inv_kinds = {i["kind"] for i in fr_json["inversions"]}
+    assert inv_kinds == {"scale", "control"}
+
+    # Failed run with heavy artifact -> reclaimable by `ur gc`, while n1's supported artifact is protected!
+    r_fail = co.run(
+        "python3 -c \"import os, sys; open(os.environ['UR_ARTIFACTS'] + '/dead.bin', 'wb').write(b'x' * 32768); sys.exit(1)\""
+    )
+    assert r_fail.status == "failed"
+    assert r_fail.artifacts_dir is not None and r_fail.artifacts_dir.is_dir()
+
+    # Pulse detects invariant violation + inversions!
+    pulse_json = json.loads(run_cli(["pulse", "--json"], cwd=proj_dir, check=True).stdout)
+    alert_codes = {a["code"] for a in pulse_json["alerts"]}
+    assert "invariant_violation" in alert_codes
+    assert "scaling_inversion" in alert_codes
+    assert "control_inversion" in alert_codes
+
+    # GC dry-run then real GC: reclaims failed run artifact, protects supported n1 artifact!
+    gc_dry = json.loads(run_cli(["gc", "--dry-run", "--json"], cwd=proj_dir, check=True).stdout)
+    assert r_fail.id in gc_dry["pruned_runs"]
+    assert r1.id not in gc_dry["pruned_runs"]
+    assert gc_dry["reclaimed_bytes"] >= 32768
+
+    gc_real = json.loads(run_cli(["gc", "--json"], cwd=proj_dir, check=True).stdout)
+    assert r_fail.id in gc_real["pruned_runs"]
+    assert not proj.store.artifacts_dir(r_fail.id).exists()
+    assert proj.store.run_json(r_fail.id).is_file()
+    assert proj.store.run_log(r_fail.id).is_file()
+    assert proj.store.artifacts_dir(r1.id).is_dir()
+
+

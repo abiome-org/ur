@@ -283,3 +283,39 @@ def test_cli_trace_node_and_run_with_cutoff_and_grep(
     out_human = run_cli(["trace", r1.id, "--limit", "1"], cwd=sample_project, check=True).stdout
     assert "custom-harness" in out_human
     assert "energy conserved" in out_human
+
+
+def test_archived_codex_transcript_recovery_and_nested_t3_thread_id(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    tid = "01a26353-7750-7051-9245-aeb98ad82dba"
+    orig = _write_jsonl(
+        fake_home / ".codex" / "sessions" / "2026" / "12" / "10" / f"rollout-2026-12-10T21-19-04-{tid}.jsonl",
+        [
+            {"type": "session_meta", "timestamp": "2026-12-10T21:19:04Z", "payload": {"id": tid, "cwd": str(tmp_path)}},
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-10T21:19:10Z",
+                "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Recovered archived rollout"}]},
+            },
+        ],
+    )
+    agent = trace.detect_agent(
+        tmp_path,
+        env={"CODEX_THREAD_ID": tid, "T3CODE_THREAD_ID": "t3-nested-99"},
+        home=fake_home,
+    )
+    assert agent["harness"] == "codex"
+    assert agent["transcript"] == str(orig)
+    assert agent["t3_thread_id"] == "t3-nested-99"
+
+    # Simulate Codex archiving the rollout into ~/.codex/archived_sessions/ (original path vanishes).
+    archived = fake_home / ".codex" / "archived_sessions" / orig.name
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    orig.rename(archived)
+    assert not orig.exists()
+
+    # read_trace() automatically recovers the archived transcript!
+    turns = trace.read_trace(agent, home=fake_home)
+    assert len(turns) == 1
+    assert turns[0]["text"] == "Recovered archived rollout"
+

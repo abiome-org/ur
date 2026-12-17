@@ -47,6 +47,37 @@ def human_duration(seconds: float | None) -> str:
     return f"{hours}h{minutes:02d}m"
 
 
+def human_bytes(nbytes: int | float | None) -> str:
+    if nbytes is None:
+        return "0 B"
+    val = float(max(0, nbytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}" if val < 100 else f"{val:.0f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+def dir_size(path: Path) -> int:
+    """Compute disk bytes under `path` (does not follow symlinks)."""
+    if path.is_symlink() or not path.exists():
+        return 0
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            return path.stat().st_size
+        return 0
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            if not os.path.islink(p):
+                with contextlib.suppress(OSError):
+                    total += os.lstat(p).st_size
+    return total
+
+
 def fmt_num(value: Any) -> str:
     if value is None:
         return "n/a"

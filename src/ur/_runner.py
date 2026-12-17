@@ -1,10 +1,11 @@
 """Detached per-run worker spawned by `ur submit`: `python -m ur._runner <store_root> <rid>`.
 
-Acquires a slot on the target resource via non-blocking kernel `fcntl.flock` with
-strict priority + FIFO fairness, materializes the immutable node commit into a
-throwaway directory, links shared paths and read-only artifact mounts, executes
-the command in its own process group, captures `$UR_METRICS` and `$UR_ARTIFACTS`,
-cleans up, and releases the kernel lock.
+Acquires a slot on the target resource via non-blocking kernel `fcntl.flock` using the
+O(active) queue index with priority + session fair-share ordering, materializes the
+immutable node commit into a throwaway directory, links shared paths (protecting shared
+`.venv` from mutation) and read-only artifact mounts, executes the command in its own
+process group with live heartbeat/RSS/stall monitoring, extracts metrics, evaluates
+invariant bounds, cleans up, and releases the kernel lock.
 """
 
 from __future__ import annotations
@@ -20,10 +21,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import execute, pool
+from . import execute, invariants, metrics as metrics_mod, pool
 from .config import Config, ResourceConfig, load_config
 from .store import Store
 from .util import force_rmtree, make_read_only, now, remove_path, wrap_command
+
+HEARTBEAT_INTERVAL_S = 5.0
 
 
 def _symlink_entry(dest: Path, target: Path) -> None:
@@ -33,6 +36,34 @@ def _symlink_entry(dest: Path, target: Path) -> None:
     dest.symlink_to(target)
 
 
+def _load_handoff_env() -> dict[str, str]:
+    """Load and immediately delete the ephemeral mode-0600 caller env file, if provided."""
+    base = dict(os.environ)
+    env_path_raw = base.pop("UR_RUNNER_ENV", None)
+    if not env_path_raw:
+        return base
+    env_path = Path(env_path_raw)
+    try:
+        data = json.loads(env_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            merged = {str(k): str(v) for k, v in data.items()}
+            merged.pop("UR_RUNNER_ENV", None)
+            base = merged
+    except Exception:
+        pass
+    finally:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            env_path.unlink()
+    return base
+
+
+def _notify_mtime(store: Store, resource: str) -> float:
+    try:
+        return store.slot_notify_path(resource).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _acquire_queued_slot(
     store: Store,
     rid: str,
@@ -40,26 +71,24 @@ def _acquire_queued_slot(
     res_cfg: ResourceConfig,
     stop_flag: list[bool],
 ) -> tuple[int | None, int | None]:
-    """Wait until this run ranks within the free slots, then acquire one with flock."""
+    """Wait until this run ranks within the free slots (O(active) index), then acquire via flock."""
     n_slots = res_cfg.count
     while not stop_flag[0]:
         run = store.load_run(rid)
         if run.get("status") != "queued":
             return None, None
 
-        # Collect eligible queued runs for this resource, pruning dead queued runners.
-        queued: list[dict[str, Any]] = []
-        for other in store.all_runs():
-            if other.get("resource") != resource or other.get("status") != "queued":
-                continue
-            if other["id"] != rid:
-                other = pool.reconcile_run(store, other)
-                if other.get("status") != "queued":
-                    continue
-            queued.append(other)
+        # O(active) scan over ONLY currently queued & running jobs on this resource.
+        active = pool.reconcile_active(store, resource=resource)
+        queued = [r for r in active if r.get("status") == "queued"]
+        running = [r for r in active if r.get("status") == "running"]
+        if not any(r["id"] == rid for r in queued):
+            # Re-ensure our own active index entry if missing while still queued.
+            store.set_active(run)
+            queued.append(run)
 
-        queued.sort(key=pool.queue_sort_key)
-        rank = next((i for i, r in enumerate(queued) if r["id"] == rid), None)
+        ordered = pool.rank_queued_runs(queued, running, fair_share=res_cfg.fair_share)
+        rank = next((i for i, r in enumerate(ordered) if r["id"] == rid), None)
         if rank is None:
             return None, None
 
@@ -71,11 +100,10 @@ def _acquire_queued_slot(
                 fd = pool.try_acquire_slot(store, resource, idx)
                 if fd is None:
                     continue
-                # Verify we weren't killed while acquiring the lock.
                 with store.run_lock(rid):
                     fresh = store.load_run(rid)
                     if fresh.get("status") != "queued" or stop_flag[0]:
-                        pool.release_slot(fd)
+                        pool.release_slot(fd, store=store, resource=resource)
                         return None, None
                     fresh["status"] = "running"
                     fresh["slot"] = idx
@@ -83,73 +111,25 @@ def _acquire_queued_slot(
                     store.save_run(fresh)
                 return idx, fd
 
-        # Light jittered poll: ~50-100ms for head of queue, ~120-230ms deeper in queue.
-        base_sleep = 0.05 if rank < n_slots else 0.12
-        time.sleep(base_sleep + random.uniform(0.0, 0.08 if rank < n_slots else 0.12))
+        # Adaptive sleep with slot-release notify check so deep queues stay quiet on disk/CPU.
+        last_ntf = _notify_mtime(store, resource)
+        if rank < n_slots:
+            wait_s = 0.05 + random.uniform(0.0, 0.05)
+        elif rank < max(4, n_slots * 2):
+            wait_s = 0.15 + random.uniform(0.0, 0.10)
+        else:
+            wait_s = 0.45 + random.uniform(0.0, 0.25)
+
+        step = 0.05
+        slept = 0.0
+        while slept < wait_s and not stop_flag[0]:
+            chunk = min(step, wait_s - slept)
+            time.sleep(chunk)
+            slept += chunk
+            if _notify_mtime(store, resource) != last_ntf:
+                break
 
     return None, None
-
-
-def _parse_trailing_stdout_json(log_path: Path) -> dict[str, Any]:
-    """If stdout ends with a JSON object of scalar metrics, capture it automatically."""
-    if not log_path.is_file():
-        return {}
-    try:
-        with open(log_path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 16384))
-            tail = f.read().decode("utf-8", errors="replace")
-    except OSError:
-        return {}
-
-    lines = [ln for ln in tail.splitlines() if ln.strip() and not ln.startswith("$ ")]
-    if not lines:
-        return {}
-
-    def _valid_metrics_dict(obj: Any) -> bool:
-        return (
-            isinstance(obj, dict)
-            and bool(obj)
-            and all(isinstance(k, str) and isinstance(v, (int, float, str, bool, type(None))) for k, v in obj.items())
-        )
-
-    # 1. Single-line JSON on the final non-empty line.
-    last = lines[-1].strip()
-    if last.startswith("{") and last.endswith("}"):
-        with contextlib.suppress(Exception):
-            parsed = json.loads(last)
-            if _valid_metrics_dict(parsed):
-                return parsed
-
-    # 2. Pretty-printed multi-line JSON object ending on the final non-empty line.
-    if last == "}":
-        joined = "\n".join(lines)
-        idx = joined.rfind("\n{")
-        candidate = joined[idx + 1 :] if idx != -1 else (joined if joined.lstrip().startswith("{") else "")
-        if candidate:
-            with contextlib.suppress(Exception):
-                parsed = json.loads(candidate)
-                if _valid_metrics_dict(parsed):
-                    return parsed
-
-    return {}
-
-
-def _read_metrics(metrics_path: Path, log_path: Path) -> dict[str, Any]:
-    if metrics_path.is_file():
-        try:
-            raw = json.loads(metrics_path.read_text(encoding="utf-8"))
-        except Exception as e:
-            with open(log_path, "ab") as f:
-                f.write(f"\n[ur] Warning: could not parse $UR_METRICS JSON: {e}\n".encode())
-            return {}
-        if not isinstance(raw, dict):
-            with open(log_path, "ab") as f:
-                f.write(b"\n[ur] Warning: $UR_METRICS must contain a JSON object; ignoring.\n")
-            return {}
-        return raw
-    return _parse_trailing_stdout_json(log_path)
 
 
 def _finalize_artifacts(artifacts_dir: Path) -> None:
@@ -166,11 +146,58 @@ def _finalize_artifacts(artifacts_dir: Path) -> None:
             artifacts_dir.rmdir()
 
 
+def _last_nonempty_line(log_path: Path) -> str:
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 4096))
+            chunk = f.read().decode("utf-8", errors="replace")
+        for ln in reversed(chunk.splitlines()):
+            s = ln.strip()
+            if s and not s.startswith("$ "):
+                return s[:200]
+    except OSError:
+        pass
+    return ""
+
+
+def _write_heartbeat(store: Store, rid: str, log_path: Path, pgid: int) -> tuple[float | None, float]:
+    """Update live heartbeat JSON; return `(rss_mb, log_mtime)`."""
+    t = now()
+    log_bytes = 0
+    log_mtime = t
+    with contextlib.suppress(OSError):
+        st = log_path.stat()
+        log_bytes = st.st_size
+        log_mtime = st.st_mtime
+    rss_mb = execute.group_rss_mb(pgid)
+    last_line = _last_nonempty_line(log_path)
+    with contextlib.suppress(OSError):
+        store.write_heartbeat(rid, {
+            "ts": t,
+            "log_bytes": log_bytes,
+            "log_mtime": log_mtime,
+            "rss_mb": rss_mb,
+            "last_line": last_line,
+        })
+    return rss_mb, log_mtime
+
+
+def _has_shared_venv(shared: list[str]) -> bool:
+    for rel in shared:
+        name = Path(rel).name
+        if name in (".venv", "venv"):
+            return True
+    return False
+
+
 def _execute_in_slot(
     store: Store,
     cfg: Config,
     rid: str,
     slot_idx: int,
+    base_env: dict[str, str],
     stop_flag: list[bool],
 ) -> None:
     run = store.load_run(rid)
@@ -182,10 +209,14 @@ def _execute_in_slot(
     metrics_path = tmp_dir / ".ur_metrics.json"
     started_at = float(run.get("started_at") or now())
     timeout = run.get("timeout")
+    stall_timeout = run.get("stall_timeout")
 
     status = "failed"
     exit_code: int | None = None
-    metrics: dict[str, Any] = {}
+    timeout_reason: str | None = None
+    extracted_metrics: dict[str, Any] = {}
+    inv_verdict: dict[str, Any] | None = None
+    peak_rss_mb: float | None = None
 
     try:
         if tmp_dir.exists():
@@ -208,8 +239,12 @@ def _execute_in_slot(
 
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-        env = dict(os.environ)
+        env = dict(base_env)
         env.update(res_cfg.slots[slot_idx].get("env", {}))
+        # Protect shared .venv symlinks from `uv run` mutating/reinstalling editable packages into tmp/<rid>.
+        if cfg.workspace.protect_venv and _has_shared_venv(cfg.workspace.shared):
+            env.setdefault("UV_NO_SYNC", "1")
+            env.setdefault("UV_FROZEN", "1")
         env["UR_METRICS"] = str(metrics_path)
         env["UR_ARTIFACTS"] = str(artifacts_dir)
         env["UR_NODE"] = run["node"]
@@ -241,6 +276,12 @@ def _execute_in_slot(
                 store.save_run(fresh)
 
             deadline = (started_at + float(timeout)) if timeout is not None else None
+            last_hb = 0.0
+            last_output_ts = started_at
+            last_log_size = 0
+            with contextlib.suppress(OSError):
+                last_log_size = log_path.stat().st_size
+
             while True:
                 if stop_flag[0]:
                     execute.kill_group(proc.pid, grace=2.0)
@@ -248,12 +289,37 @@ def _execute_in_slot(
                     exit_code = proc.returncode
                     status = "killed"
                     break
-                if deadline is not None and now() >= deadline:
+                t_now = now()
+                if deadline is not None and t_now >= deadline:
                     execute.kill_group(proc.pid, grace=2.0)
                     proc.wait()
                     exit_code = proc.returncode
                     status = "timeout"
+                    timeout_reason = "wall_timeout"
                     break
+                if stall_timeout is not None:
+                    cur_size = last_log_size
+                    with contextlib.suppress(OSError):
+                        cur_size = log_path.stat().st_size
+                    if cur_size != last_log_size:
+                        last_log_size = cur_size
+                        last_output_ts = t_now
+                    elif (t_now - last_output_ts) >= float(stall_timeout):
+                        with open(log_path, "ab") as lf:
+                            lf.write(
+                                f"\n[ur] Terminated: no output for {stall_timeout:g}s (stall_timeout).\n".encode()
+                            )
+                        execute.kill_group(proc.pid, grace=2.0)
+                        proc.wait()
+                        exit_code = proc.returncode
+                        status = "timeout"
+                        timeout_reason = "stalled"
+                        break
+                if (t_now - last_hb) >= HEARTBEAT_INTERVAL_S:
+                    last_hb = t_now
+                    rss_mb, _ = _write_heartbeat(store, rid, log_path, proc.pid)
+                    if rss_mb is not None:
+                        peak_rss_mb = rss_mb if peak_rss_mb is None else max(peak_rss_mb, rss_mb)
                 try:
                     exit_code = proc.wait(timeout=0.05)
                     status = "ok" if exit_code == 0 else "failed"
@@ -261,7 +327,14 @@ def _execute_in_slot(
                 except subprocess.TimeoutExpired:
                     continue
 
-        metrics = _read_metrics(metrics_path, log_path)
+        extracted_metrics = metrics_mod.extract_metrics(metrics_path, log_path)
+        if cfg.invariants.bounds and status == "ok":
+            enforce_req = run.get("kind", "candidate") == "candidate"
+            inv_verdict = invariants.evaluate_bounds(
+                extracted_metrics,
+                cfg.invariants.bounds,
+                enforce_required=enforce_req,
+            )
     except Exception as e:
         with open(log_path, "ab") as log_f:
             log_f.write(f"\n[ur] Runner error: {e}\n".encode())
@@ -278,15 +351,21 @@ def _execute_in_slot(
                 fresh["status"] = status
             fresh["exit"] = exit_code
             fresh["wall_s"] = wall_s
-            fresh["metrics"] = metrics
+            fresh["peak_rss_mb"] = peak_rss_mb
+            fresh["metrics"] = extracted_metrics
+            fresh["invariants"] = inv_verdict
+            fresh["timeout_reason"] = timeout_reason
             fresh["finished_at"] = finished_at
             fresh["child"] = None
             store.save_run(fresh)
+        with contextlib.suppress(FileNotFoundError, OSError):
+            store.heartbeat_path(rid).unlink()
         if tmp_dir.exists():
             force_rmtree(tmp_dir)
 
 
 def run_worker(store_root: Path, rid: str) -> int:
+    base_env = _load_handoff_env()
     store = Store(store_root)
     project_path = store.project_path()
     cfg = load_config(project_path, store_root_override=store.root)
@@ -303,6 +382,7 @@ def run_worker(store_root: Path, rid: str) -> int:
     with store.run_lock(rid):
         run = store.load_run(rid)
         if run.get("status") != "queued":
+            store.clear_active(rid)
             return 0
         run["runner"] = execute.identity(os.getpid())
         store.save_run(run)
@@ -328,9 +408,9 @@ def run_worker(store_root: Path, rid: str) -> int:
         return 0
 
     try:
-        _execute_in_slot(store, cfg, rid, slot_idx, stop_flag)
+        _execute_in_slot(store, cfg, rid, slot_idx, base_env, stop_flag)
     finally:
-        pool.release_slot(slot_fd)
+        pool.release_slot(slot_fd, store=store, resource=resource)
     return 0
 
 

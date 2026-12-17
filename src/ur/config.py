@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .invariants import BoundRule, CheckSpec, parse_bound
 from .util import UrError, normalize_rel_path, read_json
 
 MARKER = ".ur-workspace"
@@ -22,6 +23,7 @@ DEFAULT_EXCLUDES = ("__pycache__/", "*.pyc", ".venv/")
 class WorkspaceConfig:
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
     shared: list[str] = field(default_factory=list)
+    protect_venv: bool = True
     max_file_mb: float = 50.0
     max_total_mb: float = 500.0
 
@@ -31,10 +33,61 @@ class ResourceConfig:
     name: str
     slots: list[dict[str, Any]]
     wrap: str = ""
+    max_queued: int | None = None
+    max_queued_per_session: int | None = None
+    fair_share: bool = True
+    default_timeout: float | None = None
+    stall_timeout: float | None = None
 
     @property
     def count(self) -> int:
         return len(self.slots)
+
+    @property
+    def effective_max_queued(self) -> int:
+        if self.max_queued is not None:
+            return self.max_queued
+        return max(32, self.count * 16)
+
+    @property
+    def effective_max_queued_per_session(self) -> int:
+        if self.max_queued_per_session is not None:
+            return self.max_queued_per_session
+        return max(24, self.count * 12)
+
+
+@dataclass
+class ObjectiveConfig:
+    metrics: dict[str, str] = field(default_factory=dict)  # key -> "max" | "min"
+    primary: str | None = None
+    scale_coord: str | None = None
+    scale_order: list[str] = field(default_factory=list)
+
+    @property
+    def primary_metric(self) -> str | None:
+        if self.primary:
+            return self.primary
+        if self.metrics:
+            return next(iter(self.metrics))
+        return None
+
+
+@dataclass
+class InvariantsConfig:
+    bounds: list[BoundRule] = field(default_factory=list)
+    checks: list[CheckSpec] = field(default_factory=list)
+
+
+@dataclass
+class TelemetryConfig:
+    plateau_runs: int = 15
+    plateau_nodes: int = 12
+    open_node_warn: int = 15
+    kill_churn_ratio: float = 0.35
+    kill_churn_min: int = 6
+    diagnostic_spin_runs: int = 12
+    stall_warn_s: float = 900.0
+    store_bloat_gb: float = 5.0
 
 
 @dataclass
@@ -43,6 +96,9 @@ class Config:
     store_root: Path
     workspace: WorkspaceConfig
     resources: dict[str, ResourceConfig]
+    objective: ObjectiveConfig = field(default_factory=ObjectiveConfig)
+    invariants: InvariantsConfig = field(default_factory=InvariantsConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
 
     def default_resource(self) -> str:
         if "cpu" in self.resources:
@@ -50,10 +106,46 @@ class Config:
         return next(iter(self.resources))
 
 
+def git_common_root(project: Path) -> Path:
+    """If `project` is a git worktree (`.git` is a file), return the main repository root."""
+    resolved = project.resolve()
+    dot_git = resolved / ".git"
+    if not dot_git.is_file():
+        return resolved
+    try:
+        text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return resolved
+    if not text.startswith("gitdir:"):
+        return resolved
+    raw_dir = text.split(":", 1)[1].strip()
+    gitdir = Path(raw_dir)
+    if not gitdir.is_absolute():
+        gitdir = (resolved / gitdir).resolve()
+    else:
+        gitdir = gitdir.resolve()
+    # A worktree gitdir lives at `<main_repo>/.git/worktrees/<name>` and has a `commondir` file.
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            common_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            common_git = Path(common_raw)
+            if not common_git.is_absolute():
+                common_git = (gitdir / common_git).resolve()
+            else:
+                common_git = common_git.resolve()
+            if common_git.name == ".git" and common_git.parent.is_dir():
+                return common_git.parent
+        except OSError:
+            pass
+    return resolved
+
+
 def default_store_root(project: Path) -> Path:
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share").expanduser() / "ur"
-    digest = hashlib.sha1(str(project.resolve()).encode()).hexdigest()[:8]
-    return base / f"{project.resolve().name}-{digest}"
+    canon = git_common_root(project)
+    digest = hashlib.sha1(str(canon).encode()).hexdigest()[:8]
+    return base / f"{canon.name}-{digest}"
 
 
 def _resolve_path(project: Path, value: str) -> Path:
@@ -84,7 +176,17 @@ def _parse_env_dict(raw: Any, label: str) -> dict[str, str]:
 def _parse_resource(name: str, raw: Any) -> ResourceConfig:
     if not isinstance(raw, dict):
         raise UrError(f".ur/config.toml: [resources.{name}] must be a table.")
-    unknown = sorted(set(raw) - {"slots", "env", "wrap"})
+    allowed_keys = {
+        "slots",
+        "env",
+        "wrap",
+        "max_queued",
+        "max_queued_per_session",
+        "fair_share",
+        "default_timeout",
+        "stall_timeout",
+    }
+    unknown = sorted(set(raw) - allowed_keys)
     if unknown:
         raise UrError(f".ur/config.toml: [resources.{name}] has unknown keys: {', '.join(unknown)}.")
     base_env = _parse_env_dict(raw.get("env"), f"[resources.{name}].env")
@@ -115,7 +217,149 @@ def _parse_resource(name: str, raw: Any) -> ResourceConfig:
         raise UrError(
             f".ur/config.toml: [resources.{name}].slots must be a positive integer or a list of slot tables."
         )
-    return ResourceConfig(name=name, slots=slots, wrap=wrap)
+
+    max_queued = raw.get("max_queued")
+    if max_queued is not None:
+        if not isinstance(max_queued, int) or isinstance(max_queued, bool) or max_queued < 0:
+            raise UrError(f".ur/config.toml: [resources.{name}].max_queued must be a non-negative integer.")
+    max_q_sess = raw.get("max_queued_per_session")
+    if max_q_sess is not None:
+        if not isinstance(max_q_sess, int) or isinstance(max_q_sess, bool) or max_q_sess < 0:
+            raise UrError(
+                f".ur/config.toml: [resources.{name}].max_queued_per_session must be a non-negative integer."
+            )
+    fair_share = raw.get("fair_share", True)
+    if not isinstance(fair_share, bool):
+        raise UrError(f".ur/config.toml: [resources.{name}].fair_share must be a boolean.")
+    default_timeout = raw.get("default_timeout")
+    if default_timeout is not None:
+        if not _is_number(default_timeout) or default_timeout <= 0:
+            raise UrError(f".ur/config.toml: [resources.{name}].default_timeout must be a positive number.")
+        default_timeout = float(default_timeout)
+    stall_timeout = raw.get("stall_timeout")
+    if stall_timeout is not None:
+        if not _is_number(stall_timeout) or stall_timeout <= 0:
+            raise UrError(f".ur/config.toml: [resources.{name}].stall_timeout must be a positive number.")
+        stall_timeout = float(stall_timeout)
+
+    return ResourceConfig(
+        name=name,
+        slots=slots,
+        wrap=wrap,
+        max_queued=max_queued,
+        max_queued_per_session=max_q_sess,
+        fair_share=fair_share,
+        default_timeout=default_timeout,
+        stall_timeout=stall_timeout,
+    )
+
+
+def _parse_objective(raw: Any, path: Path) -> ObjectiveConfig:
+    if raw is None:
+        return ObjectiveConfig()
+    if not isinstance(raw, dict):
+        raise UrError(f"{path}: [objective] must be a table.")
+    unknown = sorted(set(raw) - {"metrics", "primary", "scale_coord", "scale_order"})
+    if unknown:
+        raise UrError(f"{path}: [objective] has unknown keys: {', '.join(unknown)}.")
+    metrics_raw = raw.get("metrics", {})
+    if not isinstance(metrics_raw, dict):
+        raise UrError(f"{path}: [objective].metrics must be a table of metric = 'max' | 'min'.")
+    metrics: dict[str, str] = {}
+    for k, v in metrics_raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise UrError(f"{path}: [objective].metrics keys must be non-empty strings.")
+        if v not in ("max", "min"):
+            raise UrError(f"{path}: [objective].metrics.{k} must be 'max' or 'min', got {v!r}.")
+        metrics[k.strip()] = v
+    primary = raw.get("primary")
+    if primary is not None:
+        if not isinstance(primary, str) or not primary.strip():
+            raise UrError(f"{path}: [objective].primary must be a non-empty string.")
+        if metrics and primary not in metrics:
+            raise UrError(f"{path}: [objective].primary ({primary!r}) must appear in [objective].metrics.")
+    scale_coord = raw.get("scale_coord")
+    if scale_coord is not None and (not isinstance(scale_coord, str) or not scale_coord.strip()):
+        raise UrError(f"{path}: [objective].scale_coord must be a non-empty string.")
+    scale_order = raw.get("scale_order", [])
+    if not isinstance(scale_order, list) or not all(isinstance(x, str) for x in scale_order):
+        raise UrError(f"{path}: [objective].scale_order must be a list of strings.")
+    return ObjectiveConfig(
+        metrics=metrics,
+        primary=primary,
+        scale_coord=scale_coord,
+        scale_order=list(scale_order),
+    )
+
+
+def _parse_invariants(raw: Any, path: Path) -> InvariantsConfig:
+    if raw is None:
+        return InvariantsConfig()
+    if not isinstance(raw, dict):
+        raise UrError(f"{path}: [invariants] must be a table.")
+    unknown = sorted(set(raw) - {"bounds", "checks"})
+    if unknown:
+        raise UrError(f"{path}: [invariants] has unknown keys: {', '.join(unknown)}.")
+    bounds_raw = raw.get("bounds", [])
+    if not isinstance(bounds_raw, list) or not all(isinstance(x, str) for x in bounds_raw):
+        raise UrError(f"{path}: [invariants].bounds must be a list of strings.")
+    bounds = [parse_bound(expr) for expr in bounds_raw]
+
+    checks_raw = raw.get("checks", [])
+    if not isinstance(checks_raw, list):
+        raise UrError(f"{path}: [invariants].checks must be a list of tables.")
+    checks: list[CheckSpec] = []
+    for idx, entry in enumerate(checks_raw):
+        if not isinstance(entry, dict):
+            raise UrError(f"{path}: [invariants].checks[{idx}] must be a table.")
+        unk = sorted(set(entry) - {"name", "cmd", "timeout", "on_save"})
+        if unk:
+            raise UrError(f"{path}: [invariants].checks[{idx}] has unknown keys: {', '.join(unk)}.")
+        cname = entry.get("name")
+        ccmd = entry.get("cmd")
+        if not isinstance(cname, str) or not cname.strip():
+            raise UrError(f"{path}: [invariants].checks[{idx}].name must be a non-empty string.")
+        if not isinstance(ccmd, str) or not ccmd.strip():
+            raise UrError(f"{path}: [invariants].checks[{idx}].cmd must be a non-empty string.")
+        ctimeout = entry.get("timeout", 15.0)
+        if not _is_number(ctimeout) or ctimeout <= 0:
+            raise UrError(f"{path}: [invariants].checks[{idx}].timeout must be a positive number.")
+        on_save = entry.get("on_save", False)
+        if not isinstance(on_save, bool):
+            raise UrError(f"{path}: [invariants].checks[{idx}].on_save must be a boolean.")
+        checks.append(CheckSpec(name=cname.strip(), cmd=ccmd.strip(), timeout=float(ctimeout), on_save=on_save))
+    return InvariantsConfig(bounds=bounds, checks=checks)
+
+
+def _parse_telemetry(raw: Any, path: Path) -> TelemetryConfig:
+    if raw is None:
+        return TelemetryConfig()
+    if not isinstance(raw, dict):
+        raise UrError(f"{path}: [telemetry] must be a table.")
+    allowed = {
+        "plateau_runs",
+        "plateau_nodes",
+        "open_node_warn",
+        "kill_churn_ratio",
+        "kill_churn_min",
+        "diagnostic_spin_runs",
+        "stall_warn_s",
+        "store_bloat_gb",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise UrError(f"{path}: [telemetry] has unknown keys: {', '.join(unknown)}.")
+    defaults = TelemetryConfig()
+    return TelemetryConfig(
+        plateau_runs=int(raw.get("plateau_runs", defaults.plateau_runs)),
+        plateau_nodes=int(raw.get("plateau_nodes", defaults.plateau_nodes)),
+        open_node_warn=int(raw.get("open_node_warn", defaults.open_node_warn)),
+        kill_churn_ratio=float(raw.get("kill_churn_ratio", defaults.kill_churn_ratio)),
+        kill_churn_min=int(raw.get("kill_churn_min", defaults.kill_churn_min)),
+        diagnostic_spin_runs=int(raw.get("diagnostic_spin_runs", defaults.diagnostic_spin_runs)),
+        stall_warn_s=float(raw.get("stall_warn_s", defaults.stall_warn_s)),
+        store_bloat_gb=float(raw.get("store_bloat_gb", defaults.store_bloat_gb)),
+    )
 
 
 def load_config(project: Path, *, store_root_override: Path | None = None) -> Config:
@@ -128,7 +372,7 @@ def load_config(project: Path, *, store_root_override: Path | None = None) -> Co
     except tomllib.TOMLDecodeError as e:
         raise UrError(f"{path}: {e}") from None
 
-    unknown_top = sorted(set(data) - {"workspace", "resources", "store"})
+    unknown_top = sorted(set(data) - {"workspace", "resources", "store", "objective", "invariants", "telemetry"})
     if unknown_top:
         raise UrError(f"{path}: unknown top-level section(s): {', '.join(unknown_top)}.")
 
@@ -136,12 +380,13 @@ def load_config(project: Path, *, store_root_override: Path | None = None) -> Co
     ws_raw = data.get("workspace", {})
     if not isinstance(ws_raw, dict):
         raise UrError(f"{path}: [workspace] must be a table.")
-    unknown_ws = sorted(set(ws_raw) - {"exclude", "shared", "max_file_mb", "max_total_mb"})
+    unknown_ws = sorted(set(ws_raw) - {"exclude", "shared", "protect_venv", "max_file_mb", "max_total_mb"})
     if unknown_ws:
         raise UrError(f"{path}: [workspace] has unknown keys: {', '.join(unknown_ws)}.")
 
     exclude = ws_raw.get("exclude", list(DEFAULT_EXCLUDES))
     shared_raw = ws_raw.get("shared", [])
+    protect_venv = ws_raw.get("protect_venv", True)
     max_file_mb = ws_raw.get("max_file_mb", 50.0)
     max_total_mb = ws_raw.get("max_total_mb", 500.0)
 
@@ -149,6 +394,8 @@ def load_config(project: Path, *, store_root_override: Path | None = None) -> Co
         raise UrError(f"{path}: workspace.exclude must be a list of strings.")
     if not isinstance(shared_raw, list) or not all(isinstance(x, str) for x in shared_raw):
         raise UrError(f"{path}: workspace.shared must be a list of strings.")
+    if not isinstance(protect_venv, bool):
+        raise UrError(f"{path}: workspace.protect_venv must be a boolean.")
     shared = [normalize_rel_path(rel, label="workspace.shared") for rel in shared_raw]
     if not _is_number(max_file_mb) or max_file_mb <= 0:
         raise UrError(f"{path}: workspace.max_file_mb must be a positive number.")
@@ -158,6 +405,7 @@ def load_config(project: Path, *, store_root_override: Path | None = None) -> Co
     ws_cfg = WorkspaceConfig(
         exclude=list(exclude),
         shared=shared,
+        protect_venv=protect_venv,
         max_file_mb=float(max_file_mb),
         max_total_mb=float(max_total_mb),
     )
@@ -198,7 +446,19 @@ def load_config(project: Path, *, store_root_override: Path | None = None) -> Co
     if _inside(store_root, project):
         raise UrError(f"Store root ({store_root}) cannot live inside the project ({project}).")
 
-    return Config(project=project, store_root=store_root, workspace=ws_cfg, resources=resources)
+    objective = _parse_objective(data.get("objective"), path)
+    invariants = _parse_invariants(data.get("invariants"), path)
+    telemetry = _parse_telemetry(data.get("telemetry"), path)
+
+    return Config(
+        project=project,
+        store_root=store_root,
+        workspace=ws_cfg,
+        resources=resources,
+        objective=objective,
+        invariants=invariants,
+        telemetry=telemetry,
+    )
 
 
 # Hardware & .gitignore detection.

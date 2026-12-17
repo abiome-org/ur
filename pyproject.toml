@@ -1,6 +1,6 @@
 [project]
 name = "ur"
-version = "2.0.0"
+version = "2.1.0"
 description = "Ambient research substrate: branching research DAG, daemonless resource pool, and universal agent transcript linking."
 readme = "README.md"
 requires-python = ">=3.11"

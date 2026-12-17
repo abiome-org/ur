@@ -1,22 +1,25 @@
-"""First-class Python API and core operations for ur v2."""
+"""First-class Python API and core operations for ur."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
-from . import pool, trace
-from .config import Config, MARKER, find_project, find_workspace, load_config, render_config
+from . import diagnostics, frontier as frontier_mod, gc as gc_mod, invariants, pool, trace
+from .config import Config, MARKER, find_project, find_workspace, git_common_root, load_config, render_config
+from .diagnostics import HealthReport
+from .frontier import FrontierReport
+from .gc import GcReport
 from .store import EMPTY_TREE, NODE_ID, RUN_ID, Store
 from .util import (
     PathMatcher,
     UrError,
-    id_sort_key,
     make_writable,
     normalize_rel_path,
     now,
@@ -42,6 +45,7 @@ class Node:
     diff_stat: dict[str, int]
     agent: dict[str, Any]
     created_at: float
+    checks: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Node:
@@ -58,6 +62,7 @@ class Node:
             diff_stat=dict(data.get("diff_stat") or {"files": 0, "insertions": 0, "deletions": 0}),
             agent=dict(data.get("agent") or {}),
             created_at=float(data.get("created_at", 0.0)),
+            checks=dict(data["checks"]) if isinstance(data.get("checks"), dict) else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,6 +77,7 @@ class Node:
             "mounts": dict(self.mounts),
             "files_changed": list(self.files_changed),
             "diff_stat": dict(self.diff_stat),
+            "checks": dict(self.checks) if self.checks else None,
             "agent": dict(self.agent),
             "created_at": self.created_at,
         }
@@ -98,8 +104,18 @@ class Run:
     started_at: float | None
     finished_at: float | None
     timeout: float | None = None
+    stall_timeout: float | None = None
+    timeout_reason: str | None = None
+    kind: str = "candidate"
+    group: str | None = None
+    peak_rss_mb: float | None = None
+    invariants: dict[str, Any] | None = None
+    escaped_snapshot: bool = False
+    replaced: list[str] = field(default_factory=list)
+    unit: str | None = None
     log_path: Path | None = None
     artifacts_dir: Path | None = None
+    warnings: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, store: Store | None = None) -> Run:
@@ -127,6 +143,15 @@ class Run:
             started_at=data.get("started_at"),
             finished_at=data.get("finished_at"),
             timeout=data.get("timeout"),
+            stall_timeout=data.get("stall_timeout"),
+            timeout_reason=data.get("timeout_reason"),
+            kind=str(data.get("kind") or "candidate"),
+            group=data.get("group"),
+            peak_rss_mb=data.get("peak_rss_mb"),
+            invariants=dict(data["invariants"]) if isinstance(data.get("invariants"), dict) else None,
+            escaped_snapshot=bool(data.get("escaped_snapshot", False)),
+            replaced=list(data.get("replaced") or []),
+            unit=data.get("unit"),
             log_path=log_path,
             artifacts_dir=art_dir,
         )
@@ -140,14 +165,23 @@ class Run:
             "resource": self.resource,
             "slot": self.slot,
             "priority": self.priority,
+            "kind": self.kind,
+            "group": self.group,
             "status": self.status,
             "exit": self.exit,
             "wall_s": self.wall_s,
+            "peak_rss_mb": self.peak_rss_mb,
             "coords": dict(self.coords),
             "metrics": dict(self.metrics),
+            "invariants": dict(self.invariants) if self.invariants else None,
             "mounts": dict(self.mounts),
             "timeout": self.timeout,
+            "stall_timeout": self.stall_timeout,
+            "timeout_reason": self.timeout_reason,
+            "escaped_snapshot": self.escaped_snapshot,
+            "replaced": list(self.replaced),
             "runner": dict(self.runner) if self.runner else None,
+            "unit": self.unit,
             "agent": dict(self.agent),
             "created_at": self.created_at,
             "started_at": self.started_at,
@@ -209,15 +243,60 @@ def _validate_status(status: str) -> str:
     return status
 
 
-class Workspace:
-    """An isolated working checkout materialized from a research node."""
+def _checkout_id_for_dir(project: Project, checkout_dir: Path) -> tuple[str, str]:
+    """Return `(checkout_id, kind)` for a live project root or git worktree directory."""
+    resolved = checkout_dir.resolve()
+    canonical = project.store.project_path().resolve()
+    if resolved == canonical:
+        return "_root", "root"
+    digest = hashlib.sha1(str(resolved).encode()).hexdigest()[:8]
+    return f"wt-{digest}", "worktree"
 
-    def __init__(self, project: Project, wid: str):
+
+class Checkout:
+    """Unified mutable checkout (project root, git worktree, or isolated `ur fork` workspace)."""
+
+    def __init__(self, project: Project, cid: str, path: Path, kind: str = "root"):
         self.project = project
-        self.id = wid
-        self.path = project.store.ws_path(wid)
-        # Validate existence.
-        project.store.load_ws(wid)
+        self.id = cid
+        self.path = path.resolve()
+        self.kind = kind  # "root" | "worktree" | "workspace"
+        self._ensure_meta()
+
+    def _ensure_meta(self) -> None:
+        store = self.project.store
+        if store.ws_meta_path(self.id).is_file():
+            return
+        if self.kind == "workspace":
+            # Isolated workspaces must already exist.
+            store.load_ws(self.id)
+            return
+        with store.ws_lock(self.id):
+            if store.ws_meta_path(self.id).is_file():
+                return
+            t = now()
+            head_id = "n0"
+            if store.node_path("n0").is_file():
+                # Match existing node tree if this checkout was already exported/synced.
+                try:
+                    cur_tree = self._snapshot_tree({})
+                    matched = store.find_node_by_tree(cur_tree, {})
+                    if matched is not None:
+                        head_id = matched["id"]
+                except UrError:
+                    pass
+            store.save_ws({
+                "id": self.id,
+                "name": self.path.name if self.kind == "worktree" else "root",
+                "kind": self.kind,
+                "path": str(self.path),
+                "base": head_id,
+                "head": head_id,
+                "mounts": {},
+                "pending_parents": [],
+                "created_at": t,
+                "updated_at": t,
+            })
 
     def _meta(self) -> dict[str, Any]:
         return self.project.store.load_ws(self.id)
@@ -268,73 +347,103 @@ class Workspace:
             return True
         return False
 
+    def _run_on_save_checks(self) -> dict[str, Any] | None:
+        on_save_checks = [c for c in self.project.cfg.invariants.checks if c.on_save]
+        if not on_save_checks:
+            return None
+        return invariants.run_checks(self.path, on_save_checks)
+
+    def _save_locked(
+        self,
+        *,
+        note: str = "",
+        status: str | None = None,
+        tags: dict[str, Any] | None = None,
+        dedupe_existing_tree: bool = False,
+    ) -> Node:
+        """Snapshot or update metadata under `ws_lock` (eliminating TOCTOU races)."""
+        store = self.project.store
+        meta = store.load_ws(self.id)
+        head_id = meta["head"]
+        head_node = store.load_node(head_id)
+        ws_mounts = dict(meta.get("mounts") or {})
+        cur_tree = self._snapshot_tree(ws_mounts)
+        dirty = self._is_dirty(meta, cur_tree, head_node)
+
+        # For auto-snapshotting live project/worktree checkouts, reuse an identical existing node if clean-exported.
+        if dirty and dedupe_existing_tree and not meta.get("pending_parents"):
+            matched = store.find_node_by_tree(cur_tree, ws_mounts)
+            if matched is not None:
+                meta["head"] = matched["id"]
+                meta["updated_at"] = now()
+                store.save_ws(meta)
+                return Node.from_dict(matched)
+
+        if dirty or head_id == "n0":
+            if not dirty and head_id == "n0" and status is None and not note and not tags:
+                return Node.from_dict(head_node)
+            nid = store.new_id("n")
+            pending = [p for p in (meta.get("pending_parents") or []) if p != head_id]
+            parent_ids = [head_id] + list(dict.fromkeys(pending))
+            parent_commits = [store.load_node(pid)["commit"] for pid in parent_ids]
+            commit = store.commit(cur_tree, parent_commits, note or f"{self.id}: {nid}")
+            store.keep(nid, commit)
+            files_changed = [p for _, p in store.changed(head_node["commit"], commit)]
+            diff_stat = store.diff_stat(head_node["commit"], commit)
+            checks_res = self._run_on_save_checks() if (note or status is not None) else None
+            node_dict: dict[str, Any] = {
+                "id": nid,
+                "parents": parent_ids,
+                "commit": commit,
+                "tree": cur_tree,
+                "status": status or "open",
+                "note": note,
+                "tags": dict(tags or {}),
+                "mounts": ws_mounts,
+                "files_changed": files_changed,
+                "diff_stat": diff_stat,
+                "checks": checks_res,
+                "agent": trace.detect_agent(self.path),
+                "created_at": now(),
+            }
+            store.save_node(node_dict)
+            meta["head"] = nid
+            meta["pending_parents"] = []
+            meta["updated_at"] = now()
+            store.save_ws(meta)
+            return Node.from_dict(node_dict)
+
+        # Unchanged non-root node: update metadata in place.
+        if status is not None:
+            head_node["status"] = status
+        if note:
+            head_node["note"] = note
+        if tags:
+            merged_tags = dict(head_node.get("tags") or {})
+            merged_tags.update(tags)
+            head_node["tags"] = merged_tags
+        checks_res = self._run_on_save_checks()
+        if checks_res is not None:
+            head_node["checks"] = checks_res
+        store.save_node(head_node)
+        meta["updated_at"] = now()
+        store.save_ws(meta)
+        return Node.from_dict(head_node)
+
     def save(
         self,
         note: str = "",
         status: str | None = None,
         tags: dict[str, Any] | None = None,
     ) -> Node:
-        """Snapshot workspace changes into a new node, or update head metadata if unchanged."""
+        """Snapshot checkout changes into a new node, or update head metadata if unchanged."""
         if status is not None:
             _validate_status(status)
-        store = self.project.store
-        with store.ws_lock(self.id):
-            meta = store.load_ws(self.id)
-            head_id = meta["head"]
-            head_node = store.load_node(head_id)
-            ws_mounts = dict(meta.get("mounts") or {})
-            cur_tree = self._snapshot_tree(ws_mounts)
-            dirty = self._is_dirty(meta, cur_tree, head_node)
-
-            if dirty or head_id == "n0":
-                # Mint a new node (also mints from n0 so the root initial snapshot is never overwritten).
-                if not dirty and head_id == "n0" and status is None and not note and not tags:
-                    return Node.from_dict(head_node)
-                nid = store.new_id("n")
-                pending = [p for p in (meta.get("pending_parents") or []) if p != head_id]
-                parent_ids = [head_id] + list(dict.fromkeys(pending))
-                parent_commits = [store.load_node(pid)["commit"] for pid in parent_ids]
-                commit = store.commit(cur_tree, parent_commits, note or f"{self.id}: {nid}")
-                store.keep(nid, commit)
-                files_changed = [p for _, p in store.changed(head_node["commit"], commit)]
-                diff_stat = store.diff_stat(head_node["commit"], commit)
-                node_dict: dict[str, Any] = {
-                    "id": nid,
-                    "parents": parent_ids,
-                    "commit": commit,
-                    "tree": cur_tree,
-                    "status": status or "open",
-                    "note": note,
-                    "tags": dict(tags or {}),
-                    "mounts": ws_mounts,
-                    "files_changed": files_changed,
-                    "diff_stat": diff_stat,
-                    "agent": trace.detect_agent(self.path),
-                    "created_at": now(),
-                }
-                store.save_node(node_dict)
-                meta["head"] = nid
-                meta["pending_parents"] = []
-                meta["updated_at"] = now()
-                store.save_ws(meta)
-                return Node.from_dict(node_dict)
-
-            # Unchanged non-root node: update metadata in place.
-            if status is not None:
-                head_node["status"] = status
-            if note:
-                head_node["note"] = note
-            if tags:
-                merged_tags = dict(head_node.get("tags") or {})
-                merged_tags.update(tags)
-                head_node["tags"] = merged_tags
-            store.save_node(head_node)
-            meta["updated_at"] = now()
-            store.save_ws(meta)
-            return Node.from_dict(head_node)
+        with self.project.store.ws_lock(self.id):
+            return self._save_locked(note=note, status=status, tags=tags, dedupe_existing_tree=False)
 
     def ensure_snapshot(self) -> str:
-        """If the workspace has uncommitted changes, mint an open node and advance head."""
+        """Atomically snapshot dirty checkout changes into an immutable open node and return head id."""
         store = self.project.store
         with store.ws_lock(self.id):
             meta = store.load_ws(self.id)
@@ -344,8 +453,13 @@ class Workspace:
             cur_tree = self._snapshot_tree(ws_mounts)
             if not self._is_dirty(meta, cur_tree, head_node):
                 return head_id
-        node = self.save(note="", status="open")
-        return node.id
+            node = self._save_locked(
+                note="",
+                status="open",
+                tags=None,
+                dedupe_existing_tree=(self.kind != "workspace"),
+            )
+            return node.id
 
     def submit(
         self,
@@ -354,8 +468,13 @@ class Workspace:
         resource: str | None = None,
         priority: int = 0,
         timeout: float | None = None,
+        stall_timeout: float | None = None,
         coords: dict[str, Any] | None = None,
         mounts: dict[str, str] | None = None,
+        kind: str = "candidate",
+        group: str | None = None,
+        replace: bool = False,
+        allow_duplicate: bool = False,
     ) -> Run:
         return self.project.submit(
             self,
@@ -363,8 +482,13 @@ class Workspace:
             resource=resource,
             priority=priority,
             timeout=timeout,
+            stall_timeout=stall_timeout,
             coords=coords,
             mounts=mounts,
+            kind=kind,
+            group=group,
+            replace=replace,
+            allow_duplicate=allow_duplicate,
         )
 
     def run(
@@ -374,8 +498,13 @@ class Workspace:
         resource: str | None = None,
         priority: int = 0,
         timeout: float | None = None,
+        stall_timeout: float | None = None,
         coords: dict[str, Any] | None = None,
         mounts: dict[str, str] | None = None,
+        kind: str = "candidate",
+        group: str | None = None,
+        replace: bool = False,
+        allow_duplicate: bool = False,
     ) -> Run:
         return self.project.run(
             self,
@@ -383,9 +512,70 @@ class Workspace:
             resource=resource,
             priority=priority,
             timeout=timeout,
+            stall_timeout=stall_timeout,
             coords=coords,
             mounts=mounts,
+            kind=kind,
+            group=group,
+            replace=replace,
+            allow_duplicate=allow_duplicate,
         )
+
+    def diff(
+        self,
+        a: str | Node | None = None,
+        b: str | Node | None = None,
+        stat: bool = False,
+        paths: list[str] | None = None,
+    ) -> str:
+        store = self.project.store
+        left_ref = a.id if isinstance(a, Node) else (a or "head")
+        left_commit = store.load_node(self.resolve_ref(left_ref))["commit"]
+        if b is not None:
+            right_ref = b.id if isinstance(b, Node) else b
+            right_treeish = store.load_node(self.resolve_ref(right_ref))["commit"]
+        else:
+            right_treeish = self._snapshot_tree()
+        return store.diff(left_commit, right_treeish, stat=stat, paths=paths)
+
+    def check(self) -> dict[str, Any]:
+        """Run configured `[invariants].checks` against this checkout's live working tree."""
+        return invariants.run_checks(self.path, self.project.cfg.invariants.checks)
+
+    def runs(self, *, status: str | None = None, resource: str | None = None) -> list[Run]:
+        return self.project.runs(workspace=self.id, status=status, resource=resource)
+
+    def status(self) -> dict[str, Any]:
+        meta = self._meta()
+        head_node = self.project.node(meta["head"])
+        dirty = [p for _, p in self.dirty_files()]
+        ws_runs = self.runs()
+        active_runs = [r.to_dict() for r in ws_runs if r.status in pool.ACTIVE_STATUSES]
+        recent_runs = [r.to_dict() for r in ws_runs[-5:]]
+        return {
+            "scope": "workspace" if self.kind == "workspace" else self.kind,
+            "workspace": self.id,
+            "name": meta.get("name", self.id),
+            "kind": self.kind,
+            "path": str(self.path),
+            "project": str(self.project.root),
+            "base": meta["base"],
+            "head": head_node.id,
+            "head_status": head_node.status,
+            "head_note": head_node.note,
+            "dirty_files": dirty,
+            "mounts": dict(meta.get("mounts") or {}),
+            "pending_parents": list(meta.get("pending_parents") or []),
+            "active_runs": active_runs,
+            "recent_runs": recent_runs,
+        }
+
+
+class Workspace(Checkout):
+    """An isolated working checkout materialized from a research node via `ur fork`."""
+
+    def __init__(self, project: Project, wid: str):
+        super().__init__(project, wid, project.store.ws_path(wid), kind="workspace")
 
     def mount(self, run_id: str, rel_path: str) -> Path:
         """Symlink a run's read-only artifacts directory at `rel_path` inside this workspace."""
@@ -484,7 +674,6 @@ class Workspace:
                 else:
                     applied.append(f"{rel} (merged)")
 
-            # Carry over mounts from their_node unless already overridden in this workspace.
             for rel, mount_rid in (their_node.get("mounts") or {}).items():
                 if rel in ws_mounts:
                     continue
@@ -523,7 +712,6 @@ class Workspace:
                 nid = {"head": meta["head"], "base": meta["base"]}.get(node_ref, node_ref)
             target_node = store.load_node(nid)
 
-            # Remove current workspace mount symlinks before restoring files.
             old_mounts = dict(meta.get("mounts") or {})
             for rel in old_mounts:
                 p = self.path / rel
@@ -534,7 +722,6 @@ class Workspace:
             matcher = self.project.snapshot_matcher(target_mounts)
             store.restore(self.path, target_node["commit"], matcher)
 
-            # Re-link shared paths and target node's mounts.
             self.project._link_shared(self.path)
             for rel, rid in target_mounts.items():
                 art = store.artifacts_dir(rid)
@@ -552,46 +739,11 @@ class Workspace:
             store.save_ws(meta)
         return Node.from_dict(target_node)
 
-    def diff(self, a: str | Node | None = None, b: str | Node | None = None, stat: bool = False) -> str:
-        store = self.project.store
-        left_ref = a.id if isinstance(a, Node) else (a or "head")
-        left_commit = store.load_node(self.resolve_ref(left_ref))["commit"]
-        if b is not None:
-            right_ref = b.id if isinstance(b, Node) else b
-            right_treeish = store.load_node(self.resolve_ref(right_ref))["commit"]
-        else:
-            right_treeish = self._snapshot_tree()
-        return store.diff(left_commit, right_treeish, stat=stat)
-
     def fork(self, name: str | None = None) -> Workspace:
         return self.project.fork(self.head, name=name)
 
-    def runs(self, *, status: str | None = None, resource: str | None = None) -> list[Run]:
-        return self.project.runs(workspace=self.id, status=status, resource=resource)
-
-    def status(self) -> dict[str, Any]:
-        meta = self._meta()
-        head_node = self.project.node(meta["head"])
-        dirty = [p for _, p in self.dirty_files()]
-        ws_runs = self.runs()
-        active_runs = [r.to_dict() for r in ws_runs if r.status in pool.ACTIVE_STATUSES]
-        recent_runs = [r.to_dict() for r in ws_runs[-5:]]
-        return {
-            "scope": "workspace",
-            "workspace": self.id,
-            "name": meta.get("name", self.id),
-            "path": str(self.path),
-            "project": str(self.project.root),
-            "base": meta["base"],
-            "head": head_node.id,
-            "head_status": head_node.status,
-            "head_note": head_node.note,
-            "dirty_files": dirty,
-            "mounts": dict(meta.get("mounts") or {}),
-            "pending_parents": list(meta.get("pending_parents") or []),
-            "active_runs": active_runs,
-            "recent_runs": recent_runs,
-        }
+    def remove(self, *, force: bool = False) -> None:
+        self.project.remove_workspace(self.id, force=force)
 
 
 class Project:
@@ -620,8 +772,11 @@ class Project:
         return PathMatcher(patterns)
 
     def _link_shared(self, dest: Path) -> None:
+        canonical = self.store.project_path().resolve()
         for rel in self.cfg.workspace.shared:
             src = self.root / rel
+            if not src.exists() and canonical != self.root:
+                src = canonical / rel
             if not src.exists():
                 continue
             dst = dest / rel
@@ -637,6 +792,19 @@ class Project:
             return supported[-1].id
         return "n0"
 
+    def checkout(self, path: str | Path | None = None) -> Checkout:
+        """Return the Checkout for `path` (an isolated Workspace, a git worktree, or project root)."""
+        target = self.root if path is None else Path(path).expanduser().resolve()
+        ws_found = find_workspace(target)
+        if ws_found is not None:
+            _, marker = ws_found
+            if Path(marker["root"]).resolve() == self.store.root:
+                return Workspace(self, str(marker["id"]))
+        # Determine whether target is project root or a git worktree checkout.
+        wt_proj = find_project(target) or self.root
+        cid, kind = _checkout_id_for_dir(self, wt_proj)
+        return Checkout(self, cid, wt_proj, kind=kind)
+
     def fork(self, ref: str | Node | None = None, name: str | None = None) -> Workspace:
         if ref is None:
             nid = self._default_fork_node()
@@ -648,6 +816,8 @@ class Project:
 
         if name is not None:
             wid = validate_workspace_name(name)
+            if wid.startswith(("_root", "wt-")):
+                raise UrError(f"Workspace name {wid!r} uses a reserved prefix.")
             if self.store.ws_meta_path(wid).exists() or self.store.ws_path(wid).exists():
                 raise UrError(f"Workspace {wid!r} already exists.")
         else:
@@ -672,6 +842,7 @@ class Project:
         self.store.save_ws({
             "id": wid,
             "name": name or wid,
+            "kind": "workspace",
             "base": nid,
             "head": nid,
             "mounts": mounts,
@@ -686,6 +857,16 @@ class Project:
 
     def workspaces(self) -> list[Workspace]:
         return [Workspace(self, m["id"]) for m in self.store.all_ws()]
+
+    def remove_workspace(self, wid: str, *, force: bool = False) -> None:
+        ws = Workspace(self, wid)
+        active = [r for r in self.active_runs() if r.workspace == wid]
+        if active and not force:
+            rids = ", ".join(r.id for r in active[:4])
+            raise UrError(f"Workspace {wid!r} has active run(s): {rids}. Pass --force or kill them first.")
+        if not force and ws.dirty_files():
+            raise UrError(f"Workspace {wid!r} has uncommitted changes. Save them (`ur save`) or pass --force.")
+        self.store.remove_ws(wid)
 
     def node(self, nid: str) -> Node:
         return Node.from_dict(self.store.load_node(nid))
@@ -728,19 +909,57 @@ class Project:
             out[norm] = rid
         return out
 
+    def _collect_submit_warnings(self, run: Run) -> list[str]:
+        warnings: list[str] = []
+        if run.escaped_snapshot:
+            warnings.append(
+                f"command references mutable project root ({self.root}); `ur` already snapshots your live working tree—"
+                "drop `cd <project>` and stale `--node` to preserve reproducibility."
+            )
+        # Warn if submitting a candidate against a superseded ancestor node.
+        if run.kind == "candidate" and run.node != "n0":
+            nodes = self.store.all_nodes()
+            stale = frontier_mod.find_stale_nodes(nodes)
+            if run.node in stale:
+                warnings.append(
+                    f"submitting candidate run against superseded ancestor {run.node}; "
+                    "pass `--kind control` if intentional or switch to a frontier/supported node."
+                )
+        # Surface high-severity session health alerts concisely (max 1 ambient nudge per submit).
+        sess_id = str((run.agent or {}).get("session_id") or "")
+        if sess_id:
+            health = diagnostics.analyze_health(self.store, self.cfg, session_id=sess_id)
+            for alert in health.alerts:
+                if alert.code in ("snapshot_escape", "stale_node_runs"):
+                    continue
+                if alert.severity == "high":
+                    warnings.append(f"[{alert.code}] {alert.summary} ({alert.action})")
+                    break
+        return warnings
+
     def submit(
         self,
-        target: Workspace | Node | str,
+        target: Checkout | Workspace | Node | str | None,
         cmd: str,
         *,
         resource: str | None = None,
         priority: int = 0,
         timeout: float | None = None,
+        stall_timeout: float | None = None,
         coords: dict[str, Any] | None = None,
         mounts: dict[str, str] | None = None,
+        kind: str = "candidate",
+        group: str | None = None,
+        replace: bool = False,
+        allow_duplicate: bool = False,
     ) -> Run:
         wid: str | None = None
-        if isinstance(target, Workspace):
+        if target is None:
+            co = self.checkout(self.root)
+            wid = co.id
+            nid = co.ensure_snapshot()
+            agent_cwd = co.path
+        elif isinstance(target, Checkout):
             wid = target.id
             nid = target.ensure_snapshot()
             agent_cwd = target.path
@@ -753,10 +972,14 @@ class Project:
                 nid = target
                 agent_cwd = self.root
             elif self.store.ws_meta_path(target).is_file():
-                ws = Workspace(self, target)
-                wid = ws.id
-                nid = ws.ensure_snapshot()
-                agent_cwd = ws.path
+                meta = self.store.load_ws(target)
+                if meta.get("kind") in ("root", "worktree"):
+                    co = Checkout(self, target, Path(meta["path"]), kind=meta["kind"])
+                else:
+                    co = Workspace(self, target)
+                wid = co.id
+                nid = co.ensure_snapshot()
+                agent_cwd = co.path
             else:
                 raise UrError(f"{target!r} is neither a valid node id nor an existing workspace id.")
         else:
@@ -764,6 +987,11 @@ class Project:
 
         res_name = resource or self.cfg.default_resource()
         norm_mounts = self._normalize_run_mounts(mounts)
+
+        anc_nodes: set[str] | None = None
+        if replace and not group:
+            anc_nodes = frontier_mod.ancestor_map(self.store.all_nodes()).get(nid, set())
+
         rec = pool.submit(
             self.store,
             self.cfg,
@@ -773,22 +1001,35 @@ class Project:
             resource=res_name,
             priority=priority,
             timeout=timeout,
+            stall_timeout=stall_timeout,
             coords=coords,
             mounts=norm_mounts,
             agent=trace.detect_agent(agent_cwd),
+            kind=kind,
+            group=group,
+            replace=replace,
+            allow_duplicate=allow_duplicate,
+            ancestor_nodes=anc_nodes,
         )
-        return Run.from_dict(rec, store=self.store)
+        run_obj = Run.from_dict(rec, store=self.store)
+        run_obj.warnings = self._collect_submit_warnings(run_obj)
+        return run_obj
 
     def run(
         self,
-        target: Workspace | Node | str,
+        target: Checkout | Workspace | Node | str | None,
         cmd: str,
         *,
         resource: str | None = None,
         priority: int = 0,
         timeout: float | None = None,
+        stall_timeout: float | None = None,
         coords: dict[str, Any] | None = None,
         mounts: dict[str, str] | None = None,
+        kind: str = "candidate",
+        group: str | None = None,
+        replace: bool = False,
+        allow_duplicate: bool = False,
     ) -> Run:
         submitted = self.submit(
             target,
@@ -796,15 +1037,40 @@ class Project:
             resource=resource,
             priority=priority,
             timeout=timeout,
+            stall_timeout=stall_timeout,
             coords=coords,
             mounts=mounts,
+            kind=kind,
+            group=group,
+            replace=replace,
+            allow_duplicate=allow_duplicate,
         )
-        done = self.wait([submitted.id])
-        return done[0]
+        done = self.wait([submitted.id])[0]
+        done.warnings = submitted.warnings
+        return done
 
     def run_info(self, rid: str) -> Run:
         rec = pool.reconcile_run(self.store, self.store.load_run(rid))
         return Run.from_dict(rec, store=self.store)
+
+    def active_runs(
+        self,
+        *,
+        resource: str | None = None,
+        workspace: str | Checkout | None = None,
+        group: str | None = None,
+    ) -> list[Run]:
+        """Fast O(active) query for currently queued or running runs."""
+        wid = workspace.id if isinstance(workspace, Checkout) else workspace
+        entries = pool.reconcile_active(self.store, resource=resource)
+        out: list[Run] = []
+        for entry in entries:
+            if wid is not None and entry.get("workspace") != wid:
+                continue
+            if group is not None and entry.get("group") != group:
+                continue
+            out.append(Run.from_dict(self.store.load_run(entry["id"]), store=self.store))
+        return out
 
     def runs(
         self,
@@ -812,11 +1078,18 @@ class Project:
         node: str | Node | None = None,
         resource: str | None = None,
         status: str | None = None,
-        workspace: str | Workspace | None = None,
+        workspace: str | Checkout | None = None,
+        group: str | None = None,
+        kind: str | None = None,
+        session_id: str | None = None,
+        active_only: bool = False,
     ) -> list[Run]:
         nid = node.id if isinstance(node, Node) else node
-        wid = workspace.id if isinstance(workspace, Workspace) else workspace
-        recs = pool.reconcile_runs(self.store, resource=resource)
+        wid = workspace.id if isinstance(workspace, Checkout) else workspace
+        if active_only:
+            recs = [self.store.load_run(e["id"]) for e in pool.reconcile_active(self.store, resource=resource)]
+        else:
+            recs = pool.reconcile_runs(self.store, resource=resource)
         out: list[Run] = []
         for rec in recs:
             if nid is not None and rec.get("node") != nid:
@@ -824,6 +1097,12 @@ class Project:
             if status is not None and rec.get("status") != status:
                 continue
             if wid is not None and rec.get("workspace") != wid:
+                continue
+            if group is not None and rec.get("group") != group:
+                continue
+            if kind is not None and rec.get("kind", "candidate") != kind:
+                continue
+            if session_id is not None and str((rec.get("agent") or {}).get("session_id") or "") != session_id:
                 continue
             out.append(Run.from_dict(rec, store=self.store))
         return out
@@ -833,17 +1112,28 @@ class Project:
         runs: Run | str | Iterable[Run | str] | None = None,
         *,
         any_one: bool = False,
+        fail_fast: bool = False,
         timeout: float | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        progress_interval: float = 15.0,
     ) -> list[Run]:
         if runs is None:
-            rids = [r.id for r in self.runs() if r.status in pool.ACTIVE_STATUSES]
+            rids = [r.id for r in self.active_runs()]
         elif isinstance(runs, (Run, str)):
             rids = [runs.id if isinstance(runs, Run) else runs]
         else:
             rids = [r.id if isinstance(r, Run) else r for r in runs]
         if not rids:
             return []
-        recs = pool.wait_runs(self.store, rids, any_one=any_one, timeout=timeout)
+        recs = pool.wait_runs(
+            self.store,
+            rids,
+            any_one=any_one,
+            fail_fast=fail_fast,
+            timeout=timeout,
+            on_event=on_event,
+            progress_interval=progress_interval,
+        )
         return [Run.from_dict(r, store=self.store) for r in recs]
 
     def kill(self, run: Run | str) -> Run:
@@ -851,7 +1141,45 @@ class Project:
         rec = pool.kill_run(self.store, rid)
         return Run.from_dict(rec, store=self.store)
 
-    def diff(self, a: str | Node | None = None, b: str | Node | None = None, stat: bool = False) -> str:
+    def kill_matching(
+        self,
+        *,
+        queued_only: bool = True,
+        resource: str | None = None,
+        group: str | None = None,
+        node: str | Node | None = None,
+        workspace: str | Checkout | None = None,
+        session_id: str | None = None,
+        stale: bool = False,
+    ) -> list[Run]:
+        nid = node.id if isinstance(node, Node) else node
+        wid = workspace.id if isinstance(workspace, Checkout) else workspace
+        nodes_in: set[str] | None = None
+        if stale:
+            all_nodes = self.store.all_nodes()
+            fr = frontier_mod.compute_frontier(all_nodes, self.store.all_runs(), self.cfg)
+            nodes_in = frontier_mod.find_stale_nodes(all_nodes, frontier_ids={e.node_id for e in fr.frontier})
+            if not nodes_in:
+                return []
+        recs = pool.kill_matching(
+            self.store,
+            queued_only=queued_only,
+            resource=resource,
+            group=group,
+            node=nid,
+            workspace=wid,
+            session_id=session_id,
+            nodes_in=nodes_in,
+        )
+        return [Run.from_dict(r, store=self.store) for r in recs]
+
+    def diff(
+        self,
+        a: str | Node | None = None,
+        b: str | Node | None = None,
+        stat: bool = False,
+        paths: list[str] | None = None,
+    ) -> str:
         if a is None:
             raise UrError("Specify a node (diffed against its first parent) or two nodes.")
         a_id = a.id if isinstance(a, Node) else a
@@ -864,7 +1192,73 @@ class Project:
             b_id = b.id if isinstance(b, Node) else b
             left = node_a["commit"]
             right = self.store.load_node(b_id)["commit"]
-        return self.store.diff(left, right, stat=stat)
+        return self.store.diff(left, right, stat=stat, paths=paths)
+
+    def frontier(self, *, metrics_override: dict[str, str] | None = None) -> FrontierReport:
+        """Compute Pareto frontier, baseline deltas, plateau stats, and scaling/control inversions."""
+        return frontier_mod.compute_frontier(
+            self.store.all_nodes(),
+            self.store.all_runs(),
+            self.cfg,
+            directions_override=metrics_override,
+        )
+
+    def pulse(self, *, session_id: str | None = None, include_gc: bool = False) -> HealthReport:
+        """Compute the 1:100 compressed health, progress, and anti-spiral telemetry report."""
+        reclaimable: int | None = None
+        if include_gc:
+            reclaimable = self.gc(dry_run=True).reclaimed_bytes
+        return diagnostics.analyze_health(
+            self.store,
+            self.cfg,
+            session_id=session_id,
+            reclaimable_bytes=reclaimable,
+        )
+
+    def check(self, ref: str | Node | Checkout | None = None) -> dict[str, Any]:
+        """Run configured `[invariants].checks` on a checkout or materialized node and record verdict."""
+        if not self.cfg.invariants.checks:
+            return {"ok": True, "passed": [], "failed": [], "skipped": []}
+        if isinstance(ref, Checkout):
+            res = ref.check()
+            # Stamp head node if checkout is clean.
+            if not ref.dirty_files():
+                data = self.store.load_node(ref.head)
+                data["checks"] = res
+                self.store.save_node(data)
+            return res
+        if ref is None:
+            return self.checkout(self.root).check()
+        nid = ref.id if isinstance(ref, Node) else ref
+        node_data = self.store.load_node(nid)
+        with tempfile.TemporaryDirectory(dir=self.store.tmp()) as d:
+            tmp_dir = Path(d)
+            self.store.materialize(node_data["commit"], tmp_dir)
+            self._link_shared(tmp_dir)
+            res = invariants.run_checks(tmp_dir, self.cfg.invariants.checks)
+        node_data["checks"] = res
+        self.store.save_node(node_data)
+        return res
+
+    def gc(
+        self,
+        *,
+        dry_run: bool = True,
+        keep_days: float = 7.0,
+        prune_killed: bool = True,
+        prune_failed: bool = True,
+        prune_unmounted_open: bool = False,
+    ) -> GcReport:
+        """Preview or execute lineage-safe artifact & tmp cleanup."""
+        return gc_mod.collect_garbage(
+            self.store,
+            self.cfg,
+            dry_run=dry_run,
+            keep_days=keep_days,
+            prune_killed=prune_killed,
+            prune_failed=prune_failed,
+            prune_unmounted_open=prune_unmounted_open,
+        )
 
     def trace(
         self,
@@ -911,6 +1305,13 @@ class Project:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(art, dst)
             make_writable(dst)
+        # Keep the root checkout head synchronized when exporting back to project root.
+        if out == self.root and self.store.ws_meta_path("_root").is_file():
+            with self.store.ws_lock("_root"):
+                meta = self.store.load_ws("_root")
+                meta["head"] = nid
+                meta["updated_at"] = now()
+                self.store.save_ws(meta)
         return out
 
     def status(self) -> dict[str, Any]:
@@ -929,8 +1330,8 @@ class Project:
             }
             for m in self.store.all_ws()
         ]
-        all_runs = self.runs()
-        active = [r.to_dict() for r in all_runs if r.status in pool.ACTIVE_STATUSES]
+        active = [r.to_dict() for r in self.active_runs()]
+        health = diagnostics.analyze_health(self.store, self.cfg)
         return {
             "scope": "project",
             "project": str(self.root),
@@ -939,6 +1340,8 @@ class Project:
             "resources": resources,
             "active_runs": active,
             "workspaces": workspaces,
+            "frontier": health.frontier.to_dict(),
+            "alerts": [a.to_dict() for a in health.alerts],
         }
 
 
@@ -972,7 +1375,7 @@ def init(path: str | Path = ".", *, store_root: str | Path | None = None) -> Pro
         store_root_override=Path(store_root).expanduser().resolve() if store_root is not None else None,
     )
     store = Store(cfg.store_root)
-    store.ensure(project)
+    store.ensure(git_common_root(project))
 
     if not store.node_path("n0").is_file():
         patterns = [".ur/", ".git/", f"/{MARKER}"] + list(cfg.workspace.exclude)
@@ -995,6 +1398,7 @@ def init(path: str | Path = ".", *, store_root: str | Path | None = None) -> Pro
             "mounts": {},
             "files_changed": [],
             "diff_stat": {"files": 0, "insertions": 0, "deletions": 0},
+            "checks": None,
             "agent": trace.detect_agent(project),
             "created_at": now(),
         })
@@ -1003,7 +1407,7 @@ def init(path: str | Path = ".", *, store_root: str | Path | None = None) -> Pro
 
 
 def open_project(path: str | Path = ".") -> Project:
-    """Open the `ur` Project from the project root, any subdirectory, or any workspace."""
+    """Open the `ur` Project from the project root, any subdirectory, git worktree, or workspace."""
     start = Path(path).expanduser().resolve()
     ws_found = find_workspace(start)
     if ws_found is not None:
@@ -1018,7 +1422,7 @@ def open_project(path: str | Path = ".") -> Project:
 
 
 def current_workspace(path: str | Path = ".") -> Workspace | None:
-    """Return the active Workspace if `path` is inside one, else None."""
+    """Return the active isolated `ur fork` Workspace if `path` is inside one, else None."""
     start = Path(path).expanduser().resolve()
     ws_found = find_workspace(start)
     if ws_found is None:
@@ -1028,3 +1432,13 @@ def current_workspace(path: str | Path = ".") -> Workspace | None:
     store = Store(store_root)
     proj = Project(store.project_path(), store_root=store_root)
     return Workspace(proj, str(marker["id"]))
+
+
+def current_checkout(path: str | Path = ".") -> Checkout:
+    """Return the active Checkout for `path` (an isolated Workspace, git worktree, or project root)."""
+    start = Path(path).expanduser().resolve()
+    ws = current_workspace(start)
+    if ws is not None:
+        return ws
+    proj = open_project(start)
+    return proj.checkout(start)

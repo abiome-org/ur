@@ -493,3 +493,207 @@ def test_stdout_json_metrics_fallback_and_default_export_to_project(tmp_path: Pa
     assert (proj_dir / ".ur" / "config.toml").is_file()
 
 
+def test_admission_limits_dedupe_replace_and_fair_share_scheduling(
+    tmp_path: Path, isolated_store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = _init_pool_project(
+        tmp_path / "fair",
+        """
+[workspace]
+exclude = []
+shared = []
+
+[resources.solo]
+slots = 1
+max_queued = 4
+max_queued_per_session = 3
+fair_share = true
+""".strip()
+        + "\n",
+    )
+    ws = proj.fork()
+    order_log = tmp_path / "fair_order.txt"
+
+    # Occupy the single slot so queued jobs line up deterministically.
+    monkeypatch.setenv("UR_HARNESS", "test")
+    monkeypatch.setenv("UR_SESSION_ID", "sess-blocker")
+    blocker = ws.submit(
+        f"python3 -c \"import time; time.sleep(2.0); open({str(order_log)!r}, 'a').write('blocker\\n')\"",
+        resource="solo",
+    )
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if proj.run_info(blocker.id).status == "running":
+            break
+        time.sleep(0.03)
+    assert proj.run_info(blocker.id).status == "running"
+
+    # Session A queues 3 jobs (hits per-session cap=3).
+    monkeypatch.setenv("UR_SESSION_ID", "sess-A")
+    a1 = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('A1\\n')\"",
+        resource="solo",
+        group="grp-a",
+    )
+    # Duplicate active submission rejected unless allow_duplicate=True.
+    with pytest.raises(ur.UrError, match="Identical run already"):
+        ws.submit(
+            f"python3 -c \"open({str(order_log)!r}, 'a').write('A1\\n')\"",
+            resource="solo",
+        )
+    a2 = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('A2\\n')\"",
+        resource="solo",
+        group="grp-a",
+    )
+    a3 = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('A3\\n')\"",
+        resource="solo",
+        group="grp-a",
+    )
+    # 4th queued job from Session A hits per-session queue cap!
+    with pytest.raises(ur.UrError, match="Per-session queue limit"):
+        ws.submit(
+            f"python3 -c \"open({str(order_log)!r}, 'a').write('A4\\n')\"",
+            resource="solo",
+        )
+
+    # Session B queues 1 job at the SAME priority — fair-share must interleave B1 ahead of A2/A3!
+    monkeypatch.setenv("UR_SESSION_ID", "sess-B")
+    b1 = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('B1\\n')\"",
+        resource="solo",
+    )
+
+    # 5th total queued job hits resource max_queued=4!
+    monkeypatch.setenv("UR_SESSION_ID", "sess-C")
+    with pytest.raises(ur.UrError, match="Queue limit reached"):
+        ws.submit(
+            f"python3 -c \"open({str(order_log)!r}, 'a').write('C1\\n')\"",
+            resource="solo",
+        )
+
+    # `--replace` on grp-a cancels queued A1..A3 and queues replacement A_rep cleanly!
+    monkeypatch.setenv("UR_SESSION_ID", "sess-A")
+    a_rep = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('A_rep\\n')\"",
+        resource="solo",
+        group="grp-a",
+        replace=True,
+    )
+    assert set(a_rep.replaced) == {a1.id, a2.id, a3.id}
+    assert proj.run_info(a1.id).status == "killed"
+    assert proj.run_info(a2.id).status == "killed"
+    assert proj.run_info(a3.id).status == "killed"
+
+    # Queue one more from A so A has 2 and B has 1; B1 was created earlier and has fair_rank=0.
+    a_rep2 = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('A_rep2\\n')\"",
+        resource="solo",
+        group="grp-a",
+    )
+    done = proj.wait([blocker.id, b1.id, a_rep.id, a_rep2.id], timeout=25.0)
+    assert all(r.status == "ok" for r in done)
+    order = order_log.read_text(encoding="utf-8").splitlines()
+    assert order == ["blocker", "B1", "A_rep", "A_rep2"]
+    # O(active) index is completely clean once runs finish!
+    assert proj.store.active_runs() == []
+
+
+def test_venv_protection_escape_warning_nested_metrics_stall_and_wait_fail_fast(
+    tmp_path: Path, isolated_store: Path
+) -> None:
+    proj_dir = tmp_path / "prot"
+    proj_dir.mkdir()
+    (proj_dir / ".venv").mkdir()
+    (proj_dir / ".venv" / "marker").write_text("ok", encoding="utf-8")
+    (proj_dir / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    write_custom_config(
+        proj_dir,
+        """
+[workspace]
+exclude = ["__pycache__/"]
+shared = [".venv"]
+protect_venv = true
+
+[resources.cpu]
+slots = 2
+""".strip()
+        + "\n",
+    )
+    proj = ur.init(proj_dir)
+    co = proj.checkout()
+
+    # Shared .venv triggers UV_NO_SYNC=1 + UV_FROZEN=1, and nested JSON metrics are extracted!
+    r_env = co.run(
+        "python3 -c \"import json, os; "
+        "print(json.dumps({'val': {'main': 0.64, 'human': 0.61}, 'uv_no_sync': os.environ.get('UV_NO_SYNC')}))\"",
+        resource="cpu",
+    )
+    assert r_env.status == "ok"
+    assert r_env.metrics["val"]["main"] == 0.64
+    assert r_env.metrics["uv_no_sync"] == "1"
+
+    # Snapshot escape warning when a command does `cd <project_root>`.
+    esc_proc = run_cli(
+        ["submit", "-r", "cpu", "--", "bash", "-c", f"cd {proj_dir} && echo escaped"],
+        cwd=proj_dir,
+        check=True,
+    )
+    assert "mutable project root" in esc_proc.stderr
+    esc_rid = esc_proc.stdout.split()[0]
+    (esc_done,) = proj.wait([esc_rid], timeout=10.0)
+    assert esc_done.escaped_snapshot is True
+
+    # Stall timeout terminates silent hung process cleanly.
+    r_stall = co.run(
+        "python3 -c 'import time; time.sleep(30)'",
+        resource="cpu",
+        stall_timeout=0.4,
+    )
+    assert r_stall.status == "timeout"
+    assert r_stall.timeout_reason == "stalled"
+
+    # `ur wait --fail-fast --progress` exits non-zero immediately on failure with tail output!
+    r_slow = co.submit("python3 -c 'import time; time.sleep(30)'", resource="cpu", group="ff")
+    r_boom = co.submit(
+        "python3 -c \"import sys; print('fail_fast_boom'); sys.exit(3)\"",
+        resource="cpu",
+        group="ff",
+    )
+    ff_proc = run_cli(["wait", "--group", "ff", "--fail-fast", "--progress"], cwd=proj_dir)
+    assert ff_proc.returncode == 1
+    assert "fail_fast_boom" in ff_proc.stderr
+    # Cancel remaining slow job via alias `cancel --all --group ff`.
+    run_cli(["cancel", "--all", "--group", "ff"], cwd=proj_dir, check=True)
+    assert proj.run_info(r_slow.id).status == "killed"
+
+    # POSIX detach fallback works identically.
+    posix_proc = run_cli(
+        ["run", "-r", "cpu", "--", "python3", "-c", "print('UR_METRIC: ok=true')"],
+        cwd=proj_dir,
+        env={"UR_DETACH": "posix"},
+        check=True,
+    )
+    assert "ok=true" in posix_proc.stdout
+
+    # When systemd user session is available, verify detached runner escapes the caller's cgroup!
+    from ur import execute as ur_exec
+    if ur_exec._systemd_user_available():
+        caller_cg = Path("/proc/self/cgroup").read_text(encoding="utf-8").strip()
+        r_cg = co.run(
+            "python3 -c \"from pathlib import Path; import json, os; "
+            "open(os.environ['UR_METRICS'], 'w').write(json.dumps({'cg': Path('/proc/self/cgroup').read_text().strip()}))\"",
+            resource="cpu",
+        )
+        assert r_cg.status == "ok"
+        assert r_cg.unit and r_cg.unit.endswith(".service")
+        assert r_cg.metrics["cg"] != caller_cg
+        assert r_cg.unit in r_cg.metrics["cg"]
+
+    # CLI output aliases (`logs` / `tail`) work cleanly.
+    logs_out = run_cli(["logs", r_boom.id, "-n", "5"], cwd=proj_dir, check=True).stdout
+    assert "fail_fast_boom" in logs_out
+
+
+

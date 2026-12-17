@@ -1,24 +1,28 @@
-"""External store & bare git repository plumbing for ur v2.
+"""External store & bare git repository plumbing for ur.
 
 External store layout (lock-free across parallel workers):
     project                     path back to the project root
     counter + lock              atomic integer sequences for n1.., r1.., w1..
     code.git/                   bare git repo; every node pinned at refs/ur/<nid>
     nodes/<nid>.json            atomic JSON per research node
+    active/<rid>.json           O(active) index for queued & running runs
     runs/<rid>/
         run.json                atomic JSON per run
         run.lock                per-run lock (runner <-> kill/reconcile)
         run.log                 combined stdout/stderr log
+        heartbeat.json          live execution heartbeat (ts, rss_mb, log_bytes, last_line)
         artifacts/              output artifacts (read-only after run completes)
     slots/<resource>/<idx>.lock kernel fcntl.flock slot files
-    ws/<wid>/                   workspace checkouts (contain .ur-workspace)
-    meta/<wid>.json             workspace metadata
-    meta/<wid>.lock             per-workspace lock
+    slots/<resource>/notify     lightweight mtime wakeup hint on slot release
+    ws/<wid>/                   isolated workspace checkouts (contain .ur-workspace)
+    meta/<cid>.json             checkout metadata (`_root`, `wt-<hash>`, or `<wid>`)
+    meta/<cid>.lock             per-checkout lock
     tmp/<rid>/                  ephemeral run checkouts
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
@@ -27,7 +31,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from .util import PathMatcher, UrError, id_sort_key, list_files, locked, read_json, write_json
+from .util import PathMatcher, UrError, force_rmtree, id_sort_key, list_files, locked, read_json, write_json
 
 NODE_ID = re.compile(r"^n\d+$")
 RUN_ID = re.compile(r"^r\d+$")
@@ -76,11 +80,29 @@ class Store:
     def run_lock(self, rid: str) -> AbstractContextManager[None]:
         return locked(self.run_dir(rid) / "run.lock")
 
+    def heartbeat_path(self, rid: str) -> Path:
+        return self.run_dir(rid) / "heartbeat.json"
+
     def artifacts_dir(self, rid: str) -> Path:
         return self.run_dir(rid) / "artifacts"
 
+    def active_dir(self) -> Path:
+        return self.root / "active"
+
+    def active_path(self, rid: str) -> Path:
+        return self.active_dir() / f"{rid}.json"
+
     def slot_lock_path(self, resource: str, idx: int) -> Path:
         return self.root / "slots" / resource / f"{idx}.lock"
+
+    def slot_notify_path(self, resource: str) -> Path:
+        return self.root / "slots" / resource / "notify"
+
+    def touch_slot_notify(self, resource: str) -> None:
+        p = self.slot_notify_path(resource)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            p.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     def ws_path(self, wid: str) -> Path:
         return self.root / "ws" / wid
@@ -99,12 +121,15 @@ class Store:
     def run_tmp_dir(self, rid: str) -> Path:
         return self.tmp() / rid
 
+    def run_env_file(self, rid: str) -> Path:
+        return self.tmp() / f".env-{rid}.json"
+
     def exists(self) -> bool:
         return (self.git_dir / "HEAD").exists()
 
     def ensure(self, project: Path) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        for sub in ("nodes", "runs", "slots", "ws", "meta", "tmp"):
+        for sub in ("nodes", "runs", "active", "slots", "ws", "meta", "tmp"):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         if not self.exists():
             subprocess.run(
@@ -264,11 +289,15 @@ class Store:
     def blob(self, sha: str) -> bytes:
         return self.git("cat-file", "blob", sha, text=False).stdout
 
-    def diff(self, a: str, b: str, stat: bool = False) -> str:
+    def diff(self, a: str, b: str, stat: bool = False, paths: list[str] | None = None) -> str:
         args = ["diff", "--no-color", "--no-ext-diff"]
         if stat:
             args.append("--stat")
-        return self.git(*args, a, b).stdout
+        args += [a, b]
+        if paths:
+            args.append("--")
+            args.extend(paths)
+        return self.git(*args).stdout
 
     def changed(self, a: str, b: str) -> list[tuple[str, str]]:
         """[(status letter, path)] between two commits or trees."""
@@ -327,7 +356,15 @@ class Store:
         nodes.sort(key=lambda n: id_sort_key(n["id"]))
         return nodes
 
-    # Run records.
+    def find_node_by_tree(self, tree: str, mounts: dict[str, str]) -> dict[str, Any] | None:
+        """Return the newest existing node matching `(tree, mounts)`, if any."""
+        target_mounts = dict(mounts or {})
+        for node in reversed(self.all_nodes()):
+            if node.get("tree") == tree and dict(node.get("mounts") or {}) == target_mounts:
+                return node
+        return None
+
+    # Run records & O(active) index.
 
     def load_run(self, rid: str) -> dict[str, Any]:
         if not RUN_ID.match(rid or ""):
@@ -339,6 +376,72 @@ class Store:
 
     def save_run(self, run: dict[str, Any]) -> None:
         write_json(self.run_json(run["id"]), run)
+        status = run.get("status")
+        if status in ("queued", "running"):
+            self.set_active(run)
+        else:
+            self.clear_active(run["id"])
+
+    def set_active(self, run: dict[str, Any]) -> None:
+        """Maintain the O(active) index entry for a queued or running run."""
+        agent = run.get("agent") or {}
+        entry = {
+            "id": run["id"],
+            "node": run.get("node"),
+            "workspace": run.get("workspace"),
+            "resource": run.get("resource"),
+            "slot": run.get("slot"),
+            "priority": int(run.get("priority", 0)),
+            "status": run.get("status"),
+            "kind": run.get("kind", "candidate"),
+            "group": run.get("group"),
+            "cmd": run.get("cmd", ""),
+            "mounts": dict(run.get("mounts") or {}),
+            "session_id": agent.get("session_id"),
+            "runner": run.get("runner"),
+            "unit": run.get("unit"),
+            "created_at": float(run.get("created_at", 0.0)),
+            "started_at": run.get("started_at"),
+        }
+        write_json(self.active_path(run["id"]), entry)
+
+    def clear_active(self, rid: str) -> None:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            self.active_path(rid).unlink()
+
+    def active_runs(self, *, resource: str | None = None) -> list[dict[str, Any]]:
+        """Read ONLY currently active (queued/running) runs in O(active) time.
+
+        Lazily bootstraps the index if opened against a pre-existing store without `active/`.
+        """
+        ad = self.active_dir()
+        if not ad.is_dir():
+            # Read-only or legacy store: scan once without mutating if unwritable.
+            out: list[dict[str, Any]] = []
+            for r in self.all_runs():
+                if r.get("status") not in ("queued", "running"):
+                    continue
+                if resource is not None and r.get("resource") != resource:
+                    continue
+                out.append(r)
+            return out
+        entries: list[dict[str, Any]] = []
+        for p in ad.glob("r*.json"):
+            data = read_json(p)
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            if resource is not None and data.get("resource") != resource:
+                continue
+            entries.append(data)
+        entries.sort(key=lambda r: id_sort_key(r["id"]))
+        return entries
+
+    def write_heartbeat(self, rid: str, data: dict[str, Any]) -> None:
+        write_json(self.heartbeat_path(rid), data)
+
+    def read_heartbeat(self, rid: str) -> dict[str, Any] | None:
+        data = read_json(self.heartbeat_path(rid))
+        return data if isinstance(data, dict) else None
 
     def all_runs(self) -> list[dict[str, Any]]:
         d = self.runs_dir()
@@ -352,7 +455,7 @@ class Store:
         runs.sort(key=lambda r: id_sort_key(r["id"]))
         return runs
 
-    # Workspace records.
+    # Checkout & workspace records.
 
     def load_ws(self, wid: str) -> dict[str, Any]:
         data = read_json(self.ws_meta_path(wid))
@@ -363,14 +466,27 @@ class Store:
     def save_ws(self, ws: dict[str, Any]) -> None:
         write_json(self.ws_meta_path(ws["id"]), ws)
 
+    def remove_ws(self, wid: str) -> None:
+        ws_dir = self.ws_path(wid)
+        if ws_dir.exists() or ws_dir.is_symlink():
+            force_rmtree(ws_dir)
+        with contextlib.suppress(FileNotFoundError, OSError):
+            self.ws_meta_path(wid).unlink()
+        with contextlib.suppress(FileNotFoundError, OSError):
+            (self.root / "meta" / f"{wid}.lock").unlink()
+
     def all_ws(self) -> list[dict[str, Any]]:
+        """Return metadata for isolated `ur fork` workspaces (excludes live project/worktree checkouts)."""
         meta = self.root / "meta"
         if not meta.is_dir():
             return []
         out: list[dict[str, Any]] = []
         for p in sorted(meta.glob("*.json")):
             data = read_json(p)
-            if isinstance(data, dict) and data.get("id"):
-                out.append(data)
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            if data.get("kind") in ("root", "worktree") or str(data["id"]).startswith(("_root", "wt-")):
+                continue
+            out.append(data)
         out.sort(key=lambda w: (w.get("created_at", 0.0), id_sort_key(w["id"])))
         return out

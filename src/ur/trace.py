@@ -268,26 +268,28 @@ def _detect_claude(
 
 def _find_codex_rollout(codex_home: Path, thread_id: str | None, cwd: Path) -> tuple[str | None, str | None]:
     sessions_dir = codex_home / "sessions"
-    if not sessions_dir.is_dir():
+    archived_dir = codex_home / "archived_sessions"
+    search_roots = [d for d in (sessions_dir, archived_dir) if d.is_dir()]
+    if not search_roots:
         return thread_id, None
 
     if thread_id:
-        matches = sorted(
-            sessions_dir.rglob(f"rollout-*{thread_id}*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if matches:
-            return thread_id, str(matches[0])
+        for root in search_roots:
+            matches = sorted(
+                root.rglob(f"rollout-*{thread_id}*.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if matches:
+                return thread_id, str(matches[0])
         return thread_id, None
 
     # Fallback: scan most recent rollout files and match cwd from session_meta line.
     cwd_resolved = str(cwd.resolve())
-    rollouts = sorted(
-        sessions_dir.rglob("rollout-*.jsonl"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )[:25]
+    rollouts: list[Path] = []
+    for root in search_roots:
+        rollouts.extend(root.rglob("rollout-*.jsonl"))
+    rollouts = sorted(rollouts, key=lambda p: p.stat().st_mtime, reverse=True)[:25]
     for path in rollouts:
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
@@ -314,13 +316,14 @@ def _find_codex_rollout(codex_home: Path, thread_id: str | None, cwd: Path) -> t
                 continue
             eid = entry.get("id")
             if eid:
-                matches = sorted(
-                    sessions_dir.rglob(f"rollout-*{eid}*.jsonl"),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                if matches:
-                    return str(eid), str(matches[0])
+                for root in search_roots:
+                    matches = sorted(
+                        root.rglob(f"rollout-*{eid}*.jsonl"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if matches:
+                        return str(eid), str(matches[0])
     return None, None
 
 
@@ -456,6 +459,9 @@ def detect_agent(
         detected["transcript"] = ov_transcript
     if ov_model:
         detected["model"] = ov_model
+    # Preserve outer T3 Code thread ID when running a nested harness inside T3.
+    if e.get("T3CODE_THREAD_ID") and detected.get("harness") != "t3-code":
+        detected["t3_thread_id"] = e["T3CODE_THREAD_ID"]
     return detected
 
 
@@ -848,12 +854,79 @@ def _read_jsonl_trace(path: Path) -> list[dict[str, Any]]:
     return turns
 
 
+def resolve_transcript(
+    agent: Mapping[str, Any] | None,
+    *,
+    home: Path | None = None,
+) -> str | None:
+    """Resolve an agent's transcript URI/path, recovering archived/relocated files by session_id."""
+    if not agent:
+        return None
+    transcript = agent.get("transcript")
+    if isinstance(transcript, str) and transcript:
+        if transcript.startswith("sqlite://"):
+            return transcript
+        p = Path(transcript).expanduser()
+        if p.is_file():
+            return str(p)
+
+    # Stored path was moved/archived (e.g. Codex archived_sessions/) — relocate by harness + session_id.
+    harness = str(agent.get("harness") or "")
+    sid = str(agent.get("session_id") or "")
+    h = (Path.home() if home is None else home).expanduser()
+    if not sid:
+        return None
+
+    if harness == "codex":
+        codex_home = Path(os.environ.get("CODEX_HOME") or (h / ".codex")).expanduser()
+        # Try exact filename first inside archived_sessions (fast O(1) lookup).
+        if isinstance(transcript, str) and transcript:
+            arch_exact = codex_home / "archived_sessions" / Path(transcript).name
+            if arch_exact.is_file():
+                return str(arch_exact)
+        _, found = _find_codex_rollout(codex_home, sid, Path.cwd())
+        if found:
+            return found
+
+    if harness == "claude-code":
+        claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (h / ".claude")).expanduser()
+        found = _find_claude_transcript(claude_home, sid, None)
+        if found:
+            return found
+
+    if harness == "antigravity":
+        app_data = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (h / ".gemini" / "antigravity")).expanduser()
+        logs_dir = app_data / "brain" / sid / ".system_generated" / "logs"
+        for name in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = logs_dir / name
+            if cand.is_file():
+                return str(cand)
+
+    if harness == "prime-agent":
+        pdir = h / ".prime" / "agent" / "sessions"
+        if pdir.is_dir():
+            for m in sorted(pdir.rglob(f"*{sid}*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True):
+                if m.is_file():
+                    return str(m)
+
+    # Fallback to T3 Code SQLite transcript if a T3 thread ID was captured alongside the harness.
+    t3_tid = agent.get("t3_thread_id")
+    if isinstance(t3_tid, str) and t3_tid:
+        t3_home = Path(os.environ.get("T3CODE_HOME") or (h / ".t3")).expanduser()
+        db_path = t3_home / "userdata" / "statev2.sqlite"
+        if db_path.is_file():
+            return f"sqlite://{db_path}#thread={t3_tid}"
+
+    return None
+
+
 def read_trace(
     agent: Mapping[str, Any] | None,
     *,
     cutoff: float | None = None,
     grep: str | None = None,
     limit: int | None = None,
+    home: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Read and normalize transcript turns for an agent record.
 
@@ -862,8 +935,8 @@ def read_trace(
     """
     if not agent:
         return []
-    transcript = agent.get("transcript")
-    if not transcript or not isinstance(transcript, str):
+    transcript = resolve_transcript(agent, home=home)
+    if not transcript:
         return []
 
     if transcript.startswith("sqlite://"):
