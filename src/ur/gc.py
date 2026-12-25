@@ -51,7 +51,7 @@ def collect_garbage(
 ) -> GcReport:
     """Preview or execute lineage-safe artifact and tmp cleanup."""
     nodes = store.all_nodes()
-    runs = store.all_runs()
+    runs = store.run_history(cfg.objective.metrics)
     active_ids = {r["id"] for r in pool.reconcile_active(store)}
     fr = frontier_mod.compute_frontier(nodes, runs, cfg)
     frontier_nodes = {e.node_id for e in fr.frontier}

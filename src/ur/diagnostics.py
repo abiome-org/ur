@@ -82,7 +82,7 @@ def analyze_health(
 ) -> HealthReport:
     """Compute a 1:100 compressed health & anti-spiral report for the project (or one session)."""
     nodes = store.all_nodes()
-    runs = store.all_runs()
+    runs = store.run_history(cfg.objective.metrics)
     active = pool.reconcile_active(store)
     tcfg = cfg.telemetry
     t_now = now()
@@ -303,7 +303,7 @@ def analyze_health(
     spin_tail = 0
     for r in reversed(recent_term):
         is_diag = r.get("kind") in ("diagnostic", "ablation")
-        no_metrics = not bool(r.get("metrics"))
+        no_metrics = not r["has_metrics"]
         if is_diag or no_metrics:
             spin_tail += 1
         else:
@@ -337,7 +337,8 @@ def analyze_health(
     recent_escaped = [
         r
         for r in scoped_runs[-25:]
-        if r.get("escaped_snapshot") or pool.detect_snapshot_escape(str(r.get("cmd") or ""), cfg.project)
+        if r.get("escaped_snapshot")
+        or pool.detect_snapshot_escape(str(store.load_run(r["id"]).get("cmd") or ""), cfg.project)
     ]
     if recent_escaped:
         alerts.append(
