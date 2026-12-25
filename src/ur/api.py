@@ -990,7 +990,7 @@ class Project:
 
         anc_nodes: set[str] | None = None
         if replace and not group:
-            anc_nodes = frontier_mod.ancestor_map(self.store.all_nodes()).get(nid, set())
+            anc_nodes = frontier_mod.ancestors(self.store.all_nodes(), [nid])
 
         rec = pool.submit(
             self.store,

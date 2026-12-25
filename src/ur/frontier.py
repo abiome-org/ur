@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 
 from .config import Config
 from .invariants import invariants_ok
@@ -161,27 +161,17 @@ def _dominates(
     return strictly_better or (len(a_metrics) > len(b_metrics))
 
 
-def ancestor_map(nodes: list[dict[str, Any]]) -> dict[str, set[str]]:
-    """Map each node id to the set of all its strict ancestor node ids."""
+def ancestors(nodes: list[dict[str, Any]], tips: Iterable[str]) -> set[str]:
+    """Strict ancestors of any node in `tips` (a tip is included only if it is another tip's ancestor)."""
     parents_of = {n["id"]: list(n.get("parents") or []) for n in nodes}
-    cache: dict[str, set[str]] = {}
-
-    def _anc(nid: str) -> set[str]:
-        if nid in cache:
-            return cache[nid]
-        seen: set[str] = set()
-        stack = list(parents_of.get(nid, []))
-        while stack:
-            p = stack.pop()
-            if p not in seen and p in parents_of:
-                seen.add(p)
-                stack.extend(parents_of.get(p, []))
-        cache[nid] = seen
-        return seen
-
-    for n in nodes:
-        _anc(n["id"])
-    return cache
+    seen: set[str] = set()
+    stack = [p for tip in tips for p in parents_of.get(tip, [])]
+    while stack:
+        nid = stack.pop()
+        if nid not in seen and nid in parents_of:
+            seen.add(nid)
+            stack.extend(parents_of[nid])
+    return seen
 
 
 def find_stale_nodes(
@@ -194,15 +184,9 @@ def find_stale_nodes(
     A node is stale if it is a strict ancestor of a newer `supported` or frontier node,
     is NOT itself on the frontier, and is not `n0` (root is kept as baseline reference).
     """
-    anc = ancestor_map(nodes)
     protected = set(frontier_ids or set())
-    anchors = set(protected) | {n["id"] for n in nodes if n.get("status") == "supported"}
-    stale: set[str] = set()
-    for anchor_id in anchors:
-        for a in anc.get(anchor_id, set()):
-            if a != "n0" and a not in protected:
-                stale.add(a)
-    return stale
+    anchors = protected | {n["id"] for n in nodes if n.get("status") == "supported"}
+    return ancestors(nodes, anchors) - protected - {"n0"}
 
 
 def _scale_rank(val: Any, scale_order: list[str]) -> float | None:

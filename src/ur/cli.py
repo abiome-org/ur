@@ -14,7 +14,7 @@ from typing import Any
 
 from . import __version__, api, execute, pool
 from .api import NODE_STATUSES, Checkout, Project, Run
-from .frontier import parse_metrics_spec
+from .frontier import ancestors, parse_metrics_spec
 from .install import install_cmd
 from .invariants import invariants_ok
 from .metrics import flatten_metrics
@@ -406,10 +406,7 @@ def cmd_log(args: argparse.Namespace) -> int:
     if args.branch:
         co = api.current_checkout(Path.cwd())
         tip = _resolve_node_ref(proj, co, args.branch)
-        all_raw = proj.store.all_nodes()
-        from .frontier import ancestor_map
-
-        keep_ids = ancestor_map(all_raw).get(tip, set()) | {tip}
+        keep_ids = ancestors(proj.store.all_nodes(), [tip]) | {tip}
         nodes = [n for n in nodes if n.id in keep_ids]
 
     if args.frontier:
