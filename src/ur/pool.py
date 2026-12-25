@@ -429,13 +429,18 @@ def wait_runs(
     for rid in watched:
         store.load_run(rid)
 
+    # Finished records stay as first read until returned: they can hold megabytes of metrics.
+    latest: dict[str, dict[str, Any]] = {}
     prev_status: dict[str, str] = {}
     last_progress = now()
     deadline = (now() + timeout) if timeout is not None else None
     sleep_s = 0.05
 
     while True:
-        states = [reconcile_run(store, store.load_run(rid)) for rid in watched]
+        for rid in watched:
+            if rid not in latest or latest[rid].get("status") not in TERMINAL_STATUSES:
+                latest[rid] = reconcile_run(store, store.load_run(rid))
+        states = [latest[rid] for rid in watched]
 
         if on_event is not None:
             for r in states:
@@ -449,11 +454,9 @@ def wait_runs(
         done = [r for r in states if r.get("status") in TERMINAL_STATUSES]
         bad = [r for r in done if r.get("status") != "ok"]
         if fail_fast and bad:
-            return bad
-        if any_one and done:
-            return done
-        if not any_one and len(done) == len(watched):
-            return states
+            return [store.load_run(r["id"]) for r in bad]
+        if (any_one and done) or len(done) == len(watched):
+            return [store.load_run(r["id"]) for r in done]
 
         t_now = now()
         if on_event is not None and progress_interval > 0 and (t_now - last_progress) >= progress_interval:
