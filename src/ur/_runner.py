@@ -77,48 +77,46 @@ def _acquire_queued_slot(
         run = store.load_run(rid)
         if run.get("status") != "queued":
             return None, None
-
-        # O(active) scan over ONLY currently queued & running jobs on this resource.
-        active = pool.reconcile_active(store, resource=resource)
-        queued = [r for r in active if r.get("status") == "queued"]
-        running = [r for r in active if r.get("status") == "running"]
-        if not any(r["id"] == rid for r in queued):
-            # Re-ensure our own active index entry if missing while still queued.
+        if not store.active_path(rid).is_file():
             store.set_active(run)
-            queued.append(run)
 
-        ordered = pool.rank_queued_runs(queued, running, fair_share=res_cfg.fair_share)
-        rank = next((i for i, r in enumerate(ordered) if r["id"] == rid), None)
-        if rank is None:
-            return None, None
-
-        free_slots = pool.probe_free_slots(store, resource, n_slots)
-        if rank < len(free_slots):
-            # Rotate attempt order by rank so top-K concurrent waiters don't collide on slot 0.
-            candidates = free_slots[rank:] + free_slots[:rank]
-            for idx in candidates:
-                fd = pool.try_acquire_slot(store, resource, idx)
-                if fd is None:
-                    continue
-                with store.run_lock(rid):
-                    fresh = store.load_run(rid)
-                    if fresh.get("status") != "queued" or stop_flag[0]:
-                        pool.release_slot(fd, store=store, resource=resource)
-                        return None, None
-                    fresh["status"] = "running"
-                    fresh["slot"] = idx
-                    fresh["started_at"] = now()
-                    store.save_run(fresh)
-                return idx, fd
-
-        # Adaptive sleep with slot-release notify check so deep queues stay quiet on disk/CPU.
+        # Read the notify stamp before probing, so a release after the probe still cuts the wait short.
         last_ntf = _notify_mtime(store, resource)
-        if rank < n_slots:
-            wait_s = 0.05 + random.uniform(0.0, 0.05)
-        elif rank < max(4, n_slots * 2):
-            wait_s = 0.15 + random.uniform(0.0, 0.10)
-        else:
+        free_slots = pool.probe_free_slots(store, resource, n_slots)
+        if not free_slots:
+            # Rank can't matter while every slot is held. Skipping the queue scan keeps N waiting
+            # runners at O(N) work instead of O(N^2).
             wait_s = 0.45 + random.uniform(0.0, 0.25)
+        else:
+            active = pool.reconcile_active(store, resource=resource)
+            queued = [r for r in active if r.get("status") == "queued"]
+            running = [r for r in active if r.get("status") == "running"]
+            ordered = pool.rank_queued_runs(queued, running, fair_share=res_cfg.fair_share)
+            rank = next((i for i, r in enumerate(ordered) if r["id"] == rid), len(ordered))
+            if rank < len(free_slots):
+                # Rotate attempt order by rank so top-K concurrent waiters don't collide on slot 0.
+                candidates = free_slots[rank:] + free_slots[:rank]
+                for idx in candidates:
+                    fd = pool.try_acquire_slot(store, resource, idx)
+                    if fd is None:
+                        continue
+                    with store.run_lock(rid):
+                        fresh = store.load_run(rid)
+                        if fresh.get("status") != "queued" or stop_flag[0]:
+                            pool.release_slot(fd, store=store, resource=resource)
+                            return None, None
+                        fresh["status"] = "running"
+                        fresh["slot"] = idx
+                        fresh["started_at"] = now()
+                        store.save_run(fresh)
+                    return idx, fd
+
+            if rank < n_slots:
+                wait_s = 0.05 + random.uniform(0.0, 0.05)
+            elif rank < max(4, n_slots * 2):
+                wait_s = 0.15 + random.uniform(0.0, 0.10)
+            else:
+                wait_s = 0.45 + random.uniform(0.0, 0.25)
 
         step = 0.05
         slept = 0.0
