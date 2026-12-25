@@ -609,7 +609,7 @@ class Workspace(Checkout):
         """Three-way merge `node_ref`'s changes into this workspace and record merge lineage."""
         nid = node_ref.id if isinstance(node_ref, Node) else self.resolve_ref(node_ref)
         store = self.project.store
-        with store.ws_lock(self.id):
+        with store.ws_lock(self.id), store.blob_reader() as read_blob:
             meta = store.load_ws(self.id)
             head_node = store.load_node(meta["head"])
             their_node = store.load_node(nid)
@@ -633,7 +633,7 @@ class Workspace(Checkout):
                     continue
                 target = self.path / rel
                 cur = _read_current(target)
-                old = store.blob(base_files[rel][1]) if rel in base_files else None
+                old = read_blob(base_files[rel][1]) if rel in base_files else None
 
                 if rel not in their_files:
                     if cur is None:
@@ -646,7 +646,7 @@ class Workspace(Checkout):
                     continue
 
                 mode, sha = their_files[rel]
-                new = store.blob(sha)
+                new = read_blob(sha)
                 if cur == new:
                     continue
                 if cur is None:
