@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from .metrics import lookup_metric
 from .util import PathMatcher, UrError, force_rmtree, id_sort_key, list_files, locked, read_json, write_json
@@ -342,8 +342,31 @@ class Store:
                 result[path] = (mode, sha)
         return result
 
-    def blob(self, sha: str) -> bytes:
-        return self.git("cat-file", "blob", sha, text=False).stdout
+    @contextlib.contextmanager
+    def blob_reader(self) -> Iterator[Callable[[str], bytes]]:
+        """Yield a function that reads blobs by sha through one long-lived git process."""
+        proc = subprocess.Popen(
+            ["git", f"--git-dir={self.git_dir}", "cat-file", "--batch"],
+            cwd=self.root,
+            env=self._env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        stdin, stdout = proc.stdin, proc.stdout
+
+        def read(sha: str) -> bytes:
+            stdin.write(f"{sha}\n".encode())
+            stdin.flush()
+            header = stdout.readline().decode().split()  # "<sha> blob <size>", or "<sha> missing"
+            if len(header) != 3:
+                raise UrError(f"git cat-file failed: {' '.join(header) or 'no reply'}")
+            data = stdout.read(int(header[2]))
+            stdout.read(1)  # the newline git adds after each object
+            return data
+
+        with proc:
+            yield read
 
     def diff(self, a: str, b: str, stat: bool = False, paths: list[str] | None = None) -> str:
         args = ["diff", "--no-color", "--no-ext-diff"]
