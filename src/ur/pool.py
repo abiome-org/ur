@@ -187,7 +187,7 @@ def reconcile_run(store: Store, run: dict[str, Any]) -> dict[str, Any]:
     if child_to_kill and execute.alive(child_to_kill):
         execute.kill_group(int(child_to_kill["pid"]), grace=2.0)
     if unit_to_stop:
-        execute.stop_unit(unit_to_stop)
+        execute.stop_units([unit_to_stop])
     tmp_dir = store.run_tmp_dir(rid)
     if tmp_dir.exists():
         force_rmtree(tmp_dir)
@@ -311,7 +311,7 @@ def submit(
             if should_replace:
                 to_replace.append(other["id"])
         if to_replace:
-            killed_recs = _kill_many(store, to_replace, queued_only=True)
+            killed_recs = kill_runs(store, to_replace, queued_only=True)
             replaced_ids = [r["id"] for r in killed_recs]
             active_on_res = reconcile_active(store, resource=resource)
 
@@ -472,56 +472,13 @@ def wait_runs(
         sleep_s = min(0.15, sleep_s * 1.15)
 
 
-def kill_run(store: Store, rid: str) -> dict[str, Any]:
-    """Stop a queued or running job cleanly (process group + runner + cgroup unit) and mark it killed."""
-    with store.run_lock(rid):
-        run = store.load_run(rid)
-        if run.get("status") in TERMINAL_STATUSES:
-            store.clear_active(rid)
-            return run
-        runner_proc = run.get("runner")
-        child_proc = run.get("child")
-        unit = run.get("unit")
-        res = run.get("resource")
-        t = now()
-        run["status"] = "killed"
-        run["finished_at"] = t
-        if run.get("started_at") is not None and run.get("wall_s") is None:
-            run["wall_s"] = round(max(0.0, t - float(run["started_at"])), 4)
-        store.save_run(run)
+def kill_runs(store: Store, rids: Iterable[str], *, queued_only: bool = False) -> list[dict[str, Any]]:
+    """Stop queued or running jobs (process group + runner + cgroup unit) and return those it killed.
 
-    if child_proc and execute.alive(child_proc):
-        execute.kill_group(int(child_proc["pid"]), grace=2.0)
-    if runner_proc and execute.alive(runner_proc):
-        execute.stop(runner_proc, grace=3.0)
-    if unit:
-        execute.stop_unit(unit)
-
-    tmp_dir = store.run_tmp_dir(rid)
-    if tmp_dir.exists():
-        force_rmtree(tmp_dir)
-    env_file = store.run_env_file(rid)
-    with contextlib.suppress(FileNotFoundError, OSError):
-        env_file.unlink()
-    if res:
-        store.touch_slot_notify(str(res))
-
-    with store.run_lock(rid):
-        run = store.load_run(rid)
-        run["status"] = "killed"
-        run["child"] = None
-        if run.get("finished_at") is None:
-            run["finished_at"] = now()
-        store.save_run(run)
-        return run
-
-
-def _kill_many(store: Store, rids: list[str], *, queued_only: bool = False) -> list[dict[str, Any]]:
-    """Two-phase bulk kill: atomically mark ALL matching runs killed before terminating runners.
-
-    Prevents a later queued job from grabbing a freed slot while earlier runners are stopping.
+    Marks every run killed before stopping any, so a queued job in `rids` can't grab the slot of
+    another one, then stops them all within one grace period.
     """
-    marked: list[tuple[str, dict[str, Any] | None, dict[str, Any] | None, str | None, str | None]] = []
+    marked: list[dict[str, Any]] = []
     for rid in rids:
         with store.run_lock(rid):
             run = store.load_run(rid)
@@ -531,40 +488,29 @@ def _kill_many(store: Store, rids: list[str], *, queued_only: bool = False) -> l
                 continue
             if queued_only and st != "queued":
                 continue
-            runner_proc = run.get("runner")
-            child_proc = run.get("child")
-            unit = run.get("unit")
-            res = run.get("resource")
+            marked.append(dict(run))
             t = now()
             run["status"] = "killed"
             run["finished_at"] = t
             if run.get("started_at") is not None and run.get("wall_s") is None:
                 run["wall_s"] = round(max(0.0, t - float(run["started_at"])), 4)
             store.save_run(run)
-            marked.append((rid, child_proc, runner_proc, unit, res))
 
-    touched_res: set[str] = set()
-    for rid, child_proc, runner_proc, unit, res in marked:
-        if child_proc and execute.alive(child_proc):
-            execute.kill_group(int(child_proc["pid"]), grace=2.0)
-        if runner_proc and execute.alive(runner_proc):
-            execute.stop(runner_proc, grace=3.0)
-        if unit:
-            execute.stop_unit(unit)
-        tmp_dir = store.run_tmp_dir(rid)
+    execute.kill_groups([int(r["child"]["pid"]) for r in marked if execute.alive(r.get("child"))], grace=2.0)
+    execute.stop_all([r["runner"] for r in marked if r.get("runner")], grace=3.0)
+    execute.stop_units([r["unit"] for r in marked if r.get("unit")])
+
+    for run in marked:
+        tmp_dir = store.run_tmp_dir(run["id"])
         if tmp_dir.exists():
             force_rmtree(tmp_dir)
-        env_file = store.run_env_file(rid)
         with contextlib.suppress(FileNotFoundError, OSError):
-            env_file.unlink()
-        if res:
-            touched_res.add(str(res))
-
-    for res in touched_res:
+            store.run_env_file(run["id"]).unlink()
+    for res in {str(r["resource"]) for r in marked if r.get("resource")}:
         store.touch_slot_notify(res)
 
     results: list[dict[str, Any]] = []
-    for rid, *_ in marked:
+    for rid in (r["id"] for r in marked):
         with store.run_lock(rid):
             run = store.load_run(rid)
             run["status"] = "killed"
@@ -604,4 +550,4 @@ def kill_matching(
         if nodes_in is not None and entry.get("node") not in nodes_in:
             continue
         matching_ids.append(entry["id"])
-    return _kill_many(store, matching_ids, queued_only=queued_only)
+    return kill_runs(store, matching_ids, queued_only=queued_only)

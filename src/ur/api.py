@@ -1137,9 +1137,15 @@ class Project:
         return [Run.from_dict(r, store=self.store) for r in recs]
 
     def kill(self, run: Run | str) -> Run:
-        rid = run.id if isinstance(run, Run) else run
-        rec = pool.kill_run(self.store, rid)
-        return Run.from_dict(rec, store=self.store)
+        return self.kill_all([run])[0]
+
+    def kill_all(self, runs: Iterable[Run | str]) -> list[Run]:
+        """Kill `runs` together and return their final records; finished runs are left as they are."""
+        rids = [r.id if isinstance(r, Run) else r for r in runs]
+        for rid in rids:
+            self.store.load_run(rid)  # Reject a bad id before anything is killed.
+        pool.kill_runs(self.store, rids)
+        return [Run.from_dict(self.store.load_run(rid), store=self.store) for rid in rids]
 
     def kill_matching(
         self,
