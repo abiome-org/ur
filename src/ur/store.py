@@ -54,6 +54,10 @@ _GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_TERMINAL_PROMPT": "0",
+    # Every run writes a full checkout while it holds its slot. Git still writes small trees with one process.
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "checkout.workers",
+    "GIT_CONFIG_VALUE_0": "8",
 }
 
 # What filtering, `ur pulse`, the frontier and gc read from a run. Full records can hold megabytes of metrics.
@@ -306,8 +310,6 @@ class Store:
     def materialize(self, commit: str, dest: Path) -> None:
         """Write commit's files into dest."""
         dest.mkdir(parents=True, exist_ok=True)
-        if not self.files(commit):
-            return
         with tempfile.TemporaryDirectory(dir=self.tmp()) as d:
             index = Path(d) / "index"
             self.git("read-tree", commit, work_tree=dest, index=index)
