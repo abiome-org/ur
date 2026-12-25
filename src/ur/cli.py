@@ -839,8 +839,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 def cmd_kill(args: argparse.Namespace) -> int:
     proj = api.open_project(Path.cwd())
     if args.rids:
-        for rid in args.rids:
-            r = proj.kill(rid)
+        for r in proj.kill_all(args.rids):
             print(f"{r.id}  {r.status}")
         return 0
     if not any([args.queued, args.stale, args.group, args.node, args.resource, args.session, args.all]):

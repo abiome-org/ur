@@ -11,7 +11,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 _HAVE_PROC = Path("/proc/self/stat").exists()
 _UNIT_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -83,39 +83,46 @@ def _group_alive(pgid: int) -> bool:
     return False
 
 
-def kill_group(pgid: int, grace: float = 5.0) -> None:
-    """SIGTERM a process group, then SIGKILL if still alive after grace seconds."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except PermissionError:
-        return
+def kill_groups(pgids: Iterable[int], grace: float = 5.0) -> None:
+    """SIGTERM process groups together, then SIGKILL those still alive after one shared grace period."""
+    pending: list[int] = []
+    for pgid in pgids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGTERM)
+            pending.append(pgid)
     end = time.time() + grace
-    while time.time() < end:
-        if not _group_alive(pgid):
-            return
-        time.sleep(0.05)
+    while pending and time.time() < end:
+        pending = [pgid for pgid in pending if _group_alive(pgid)]
+        if pending:
+            time.sleep(0.05)
+    for pgid in pending:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+
+
+def kill_group(pgid: int, grace: float = 5.0) -> None:
+    kill_groups([pgid], grace)
+
+
+def _leads_group(pid: int) -> bool:
     try:
-        os.killpg(pgid, signal.SIGKILL)
+        return os.getpgid(pid) == pid
     except (ProcessLookupError, PermissionError):
-        pass
+        return False
 
 
-def stop(proc: dict[str, Any] | None, grace: float = 5.0) -> None:
-    """Stop a recorded process (and its process group if it leads one)."""
-    if not alive(proc):
-        return
-    assert proc is not None
+def stop_all(procs: Iterable[dict[str, Any]], grace: float = 5.0) -> None:
+    """Stop recorded processes, each with its process group if it leads one (every detached runner does)."""
+    live = [proc for proc in procs if alive(proc)]
+    leaders = [int(proc["pid"]) for proc in live if _leads_group(int(proc["pid"]))]
+    kill_groups(leaders, grace)
+    for proc in live:
+        if int(proc["pid"]) not in leaders:
+            _stop_process(proc, grace)
+
+
+def _stop_process(proc: dict[str, Any], grace: float) -> None:
     pid = int(proc["pid"])
-    try:
-        if os.getpgid(pid) == pid:
-            kill_group(pid, grace)
-            return
-    except ProcessLookupError:
-        return
-    except PermissionError:
-        pass
     try:
         os.kill(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
@@ -258,15 +265,15 @@ def spawn_detached(
     return ident, None
 
 
-def stop_unit(unit: str | None) -> None:
-    """Stop a transient systemd user unit (cleans up its entire cgroup cleanly)."""
-    if not unit or not shutil.which("systemctl"):
+def stop_units(units: list[str]) -> None:
+    """Stop transient systemd user units (cleans up each one's entire cgroup)."""
+    if not units or not shutil.which("systemctl"):
         return
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         subprocess.run(
-            ["systemctl", "--user", "stop", "--no-block", unit],
+            ["systemctl", "--user", "stop", "--no-block", *units],
             capture_output=True,
-            timeout=3.0,
+            timeout=3.0 + 0.1 * len(units),
         )
 
 
