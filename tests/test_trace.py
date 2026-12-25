@@ -15,6 +15,14 @@ from ur import trace
 from conftest import run_cli
 
 
+@pytest.fixture(autouse=True)
+def _outside_any_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the agent running this suite: detection walks real parent processes and transcript lookup reads real env."""
+    monkeypatch.setattr(trace, "_ancestor_chain", lambda pid=None: [(os.getpid(), "pytest")])
+    for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_HOME"):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")

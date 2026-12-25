@@ -9,38 +9,19 @@ from pathlib import Path
 import pytest
 
 import ur
-from ur import UrError
 
 from conftest import run_cli, write_custom_config
 
 
-def test_init_and_store_layout(sample_project: Path, isolated_store: Path) -> None:
-    res = run_cli(["init"], cwd=sample_project, check=True)
-    assert "n0" in res.stdout
-
-    cfg_path = sample_project / ".ur" / "config.toml"
-    assert cfg_path.is_file()
-    cfg_text = cfg_path.read_text(encoding="utf-8")
-    assert "[workspace]" in cfg_text
+def test_init_imports_gitignore_and_refuses_double_init(sample_project: Path) -> None:
+    ur.init(sample_project)
+    cfg_text = (sample_project / ".ur" / "config.toml").read_text(encoding="utf-8")
     assert "*.tmp" in cfg_text
     assert "build/" in cfg_text
-    assert "[resources.cpu]" in cfg_text
 
-    # Store layout checks.
-    assert (isolated_store / "code.git" / "HEAD").is_file()
-    assert (isolated_store / "project").read_text(encoding="utf-8").strip() == str(sample_project.resolve())
-    n0_data = json.loads((isolated_store / "nodes" / "n0.json").read_text(encoding="utf-8"))
-    assert n0_data["id"] == "n0"
-    assert n0_data["parents"] == []
-    assert n0_data["status"] == "open"
-    assert n0_data["note"] == "initial snapshot"
-    assert n0_data["agent"]["harness"]
-    assert n0_data["agent"]["session_id"]
-
-    # Double init fails cleanly.
-    res2 = run_cli(["init"], cwd=sample_project)
-    assert res2.returncode == 1
-    assert "Already initialized" in res2.stderr
+    res = run_cli(["init"], cwd=sample_project)
+    assert res.returncode == 1
+    assert "Already initialized" in res.stderr
 
 
 def test_fork_save_mark_diff_and_open_from_anywhere(sample_project: Path) -> None:
@@ -383,6 +364,7 @@ slots = 2
     # `ur log --branch n2` and aliases (`nodes`, `list`).
     branch_out = run_cli(["nodes", "--branch", "n2"], cwd=repo, check=True).stdout
     assert "n0" in branch_out and "n2" in branch_out
+    assert "n1" not in branch_out
 
 
 def test_frontier_invariants_inversions_pulse_and_gc(

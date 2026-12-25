@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
-import sys
 from pathlib import Path
-from typing import Any
+from unittest import mock
 
 import pytest
 
-import ur
+from ur import cli
 
 
 @pytest.fixture
@@ -46,20 +47,21 @@ def run_cli(
     env: dict[str, str] | None = None,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    merged_env = dict(os.environ)
-    if env:
-        merged_env.update(env)
-    proc = subprocess.run(
-        [sys.executable, "-m", "ur", *args],
-        cwd=str(cwd),
-        env=merged_env,
-        capture_output=True,
-        text=True,
-    )
-    if check and proc.returncode != 0:
-        raise AssertionError(
-            f"ur {' '.join(args)} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
+    """Run a `ur` command in this process: an interpreter start per call was half the suite's wall time."""
+    out, err = io.StringIO(), io.StringIO()
+    with (
+        mock.patch.dict(os.environ, env or {}),
+        contextlib.chdir(cwd),
+        contextlib.redirect_stdout(out),
+        contextlib.redirect_stderr(err),
+    ):
+        try:
+            rc = cli.main(args)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+    proc = subprocess.CompletedProcess(args, rc, out.getvalue(), err.getvalue())
+    if check and rc != 0:
+        raise AssertionError(f"ur {' '.join(args)} failed (rc={rc}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
     return proc
 
 
