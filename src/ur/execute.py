@@ -62,11 +62,25 @@ def alive(proc: dict[str, Any] | None) -> bool:
 def _group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    leader = _proc_stat(pgid)
+    if leader is None or leader[0] not in ("Z", "X"):
+        return True
+    # A dead leader keeps its group signalable until its parent reaps it, and the runner reaps only
+    # after kill_group returns. Count live members, or every kill waits out its full grace period.
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        with contextlib.suppress(OSError):
+            if os.getpgid(int(name)) != pgid:
+                continue
+            stat = _proc_stat(int(name))
+            if stat is None or stat[0] not in ("Z", "X"):
+                return True
+    return False
 
 
 def kill_group(pgid: int, grace: float = 5.0) -> None:

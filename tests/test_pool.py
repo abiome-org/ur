@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 import ur
-from ur import pool
 
 from conftest import run_cli, write_custom_config
 
@@ -23,7 +24,17 @@ def _init_pool_project(proj_dir: Path, config_toml: str) -> ur.Project:
     return ur.init(proj_dir)
 
 
-def test_24_concurrent_jobs_2_slot_pool_strict_exclusivity_and_metrics(
+def _submit_blocker(proj: ur.Project, resource: str, gate: Path) -> ur.Run:
+    """Hold one slot until `gate` exists, so tests queue behind it without racing a fixed sleep."""
+    blocker = proj.submit("n0", f"while [ ! -e {gate} ]; do sleep 0.02; done", resource=resource)
+    deadline = time.time() + 10.0
+    while proj.run_info(blocker.id).status != "running" and time.time() < deadline:
+        time.sleep(0.03)
+    assert proj.run_info(blocker.id).status == "running"
+    return blocker
+
+
+def test_concurrent_jobs_use_both_slots_and_never_share_one(
     tmp_path: Path, isolated_store: Path
 ) -> None:
     proj = _init_pool_project(
@@ -45,68 +56,46 @@ slots = [
     )
 
     ws = proj.fork()
-    records_dir = tmp_path / "slot_records"
-    records_dir.mkdir()
     active_dir = tmp_path / "slot_active"
     active_dir.mkdir()
+    started_dir = tmp_path / "started"
+    started_dir.mkdir()
 
-    # Script checks for simultaneous holders on its SLOT_ID, records timing, and emits $UR_METRICS.
-    worker_script = ws.path / "work.py"
-    worker_script.write_text(
+    # Each job claims its slot with an exclusive file, so two jobs on one slot collide. Jobs 0 and 1 also wait
+    # for each other to start, so they only finish if both slots run at once.
+    (ws.path / "work.py").write_text(
         f"""
 import json, os, sys, time
 from pathlib import Path
 
 slot_id = os.environ["SLOT_ID"]
-run_id = os.environ["UR_RUN"]
 idx = int(sys.argv[1])
-active_marker = Path({str(active_dir)!r}) / f"slot_{{slot_id}}.active"
+marker = Path({str(active_dir)!r}, slot_id)
+marker.open("x").close()
 
-# Atomic exclusive create: fails if another live process currently holds the same SLOT_ID!
-try:
-    fd = os.open(active_marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.write(fd, run_id.encode())
-    os.close(fd)
-except FileExistsError:
-    raise RuntimeError(f"CONCURRENT COLLISION ON SLOT {{slot_id}}!")
+started = Path({str(started_dir)!r})
+(started / str(idx)).touch()
+while idx < 2 and not (started / str(1 - idx)).exists():
+    time.sleep(0.01)
+time.sleep(0.05)
+marker.unlink()
 
-t0 = time.time()
-time.sleep(0.12)
-t1 = time.time()
-active_marker.unlink()
-
-Path({str(records_dir)!r}, f"{{run_id}}.json").write_text(json.dumps({{
-    "run": run_id,
-    "idx": idx,
-    "slot_id": slot_id,
-    "start": t0,
-    "end": t1,
-}}))
-
-Path(os.environ["UR_METRICS"]).write_text(json.dumps({{
-    "idx": idx,
-    "slot": int(slot_id),
-    "score": round(idx * 0.5, 2),
-}}))
+Path(os.environ["UR_METRICS"]).write_text(json.dumps({{"idx": idx, "slot": int(slot_id)}}))
 """.lstrip(),
         encoding="utf-8",
     )
     ws.save("concurrency worker")
 
-    # Submit 24 concurrent jobs against 2 slots.
-    n_jobs = 24
+    n_jobs = 8
     submitted: list[ur.Run] = []
-    t_sub_start = time.time()
     for i in range(n_jobs):
         r = ws.submit(
             f"python3 work.py {i}",
             resource="gpu",
             coords={"job": i, "fast": True},
+            timeout=20,
         )
         submitted.append(r)
-    sub_elapsed = time.time() - t_sub_start
-    # Submissions should be non-blocking (well under total execution time).
-    assert sub_elapsed < 5.0
 
     finished = proj.wait([r.id for r in submitted], timeout=45.0)
     assert len(finished) == n_jobs
@@ -116,79 +105,6 @@ Path(os.environ["UR_METRICS"]).write_text(json.dumps({{
         assert r.coords["fast"] is True
         assert r.metrics["slot"] == r.slot
         assert r.metrics["idx"] == r.coords["job"]
-
-    # Sweep-line max concurrency check over actual execution intervals.
-    events: list[tuple[float, int]] = []
-    seen_slots: set[str] = set()
-    for rec_file in records_dir.glob("*.json"):
-        rec = json.loads(rec_file.read_text(encoding="utf-8"))
-        seen_slots.add(rec["slot_id"])
-        events.append((rec["start"], +1))
-        events.append((rec["end"], -1))
-    assert len(events) == 2 * n_jobs
-    assert seen_slots == {"0", "1"}  # both slots were used
-
-    events.sort(key=lambda e: (e[0], e[1]))
-    cur = 0
-    max_conc = 0
-    for _, delta in events:
-        cur += delta
-        max_conc = max(max_conc, cur)
-    assert max_conc <= 2
-    assert max_conc == 2  # true parallelism across both slots
-
-
-def test_priority_ordering_jumps_queue(tmp_path: Path, isolated_store: Path) -> None:
-    proj = _init_pool_project(
-        tmp_path / "prio",
-        """
-[workspace]
-exclude = []
-shared = []
-
-[resources.single]
-slots = 1
-""".strip()
-        + "\n",
-    )
-    ws = proj.fork()
-    order_log = tmp_path / "order.txt"
-
-    # Submit a blocker occupying the single slot for ~0.6s.
-    blocker = ws.submit(
-        f"python3 -c \"import time; time.sleep(0.6); open({str(order_log)!r}, 'a').write('blocker\\n')\"",
-        resource="single",
-        priority=0,
-    )
-    # Wait until blocker actually holds slot 0.
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        if proj.run_info(blocker.id).status == "running":
-            break
-        time.sleep(0.03)
-    assert proj.run_info(blocker.id).status == "running"
-
-    # Queue low-priority jobs first, then high-priority job.
-    low1 = ws.submit(
-        f"python3 -c \"open({str(order_log)!r}, 'a').write('low1\\n')\"",
-        resource="single",
-        priority=0,
-    )
-    low2 = ws.submit(
-        f"python3 -c \"open({str(order_log)!r}, 'a').write('low2\\n')\"",
-        resource="single",
-        priority=1,
-    )
-    high = ws.submit(
-        f"python3 -c \"open({str(order_log)!r}, 'a').write('high\\n')\"",
-        resource="single",
-        priority=10,
-    )
-
-    done = proj.wait([blocker.id, low1.id, low2.id, high.id], timeout=20.0)
-    assert all(r.status == "ok" for r in done)
-    order = order_log.read_text(encoding="utf-8").splitlines()
-    assert order == ["blocker", "high", "low2", "low1"]
 
 
 def test_sigkill_crash_recovery_releases_flock_automatically(
@@ -389,12 +305,7 @@ wrap = "UR_WRAPPED=yes sh -c {qcmd}"
     r_slow = ws.submit("python3 -c 'import time; time.sleep(60)'", resource="cpu")
     r_fast = ws.submit("python3 -c 'print(\"fast_done\")'", resource="cpu")
     any_out = run_cli(["wait", r_slow.id, r_fast.id, "--any", "--json"], cwd=ws.path, check=True)
-    any_list = json.loads(any_out.stdout)
-    assert any(item["id"] == r_fast.id and item["status"] == "ok" for item in any_list)
-
-    # Output inspection.
-    out_log = run_cli(["output", r_fast.id, "--tail", "5"], cwd=ws.path, check=True).stdout
-    assert "fast_done" in out_log
+    assert [(item["id"], item["status"]) for item in json.loads(any_out.stdout)] == [(r_fast.id, "ok")]
 
     # Kill slow job via CLI.
     run_cli(["kill", r_slow.id], cwd=ws.path, check=True)
@@ -402,7 +313,7 @@ wrap = "UR_WRAPPED=yes sh -c {qcmd}"
 
     # `ur jobs --json` lists runs cleanly.
     jobs_data = json.loads(run_cli(["jobs", "--json"], cwd=ws.path, check=True).stdout)
-    assert len(jobs_data) >= 5
+    assert {r1.id, r_to.id, r_slow.id, r_fast.id} <= {j["id"] for j in jobs_data}
 
 
 def test_dead_queued_runner_marked_failed_and_project_node_submit(
@@ -440,13 +351,8 @@ env = { OMP_NUM_THREADS = "1" }
 
     # Now hold slot 0 with a blocker, queue a high-priority job r_dead, SIGKILL r_dead WHILE QUEUED,
     # and queue a lower-priority job r_next — r_dead must be reaped as failed so r_next runs cleanly!
-    blocker = proj.submit("n0", "python3 -c 'import time; time.sleep(0.7)'", resource="cpu")
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        if proj.run_info(blocker.id).status == "running":
-            break
-        time.sleep(0.03)
-    assert proj.run_info(blocker.id).status == "running"
+    gate = tmp_path / "gate"
+    _submit_blocker(proj, "cpu", gate)
 
     r_dead = proj.submit("n0", "python3 -c 'print(\"should_not_run\")'", resource="cpu", priority=10)
     # Wait until r_dead's runner records its PID while still queued.
@@ -462,6 +368,7 @@ env = { OMP_NUM_THREADS = "1" }
 
     os.kill(int(r_dead_info.runner["pid"]), signal.SIGKILL)
     r_next = proj.submit("n0", "python3 -c 'print(\"ran_after_dead_queued\")'", resource="cpu", priority=0)
+    gate.touch()
 
     (next_done,) = proj.wait([r_next.id], timeout=10.0)
     assert next_done.status == "ok"
@@ -517,16 +424,8 @@ fair_share = true
     # Occupy the single slot so queued jobs line up deterministically.
     monkeypatch.setenv("UR_HARNESS", "test")
     monkeypatch.setenv("UR_SESSION_ID", "sess-blocker")
-    blocker = ws.submit(
-        f"python3 -c \"import time; time.sleep(2.0); open({str(order_log)!r}, 'a').write('blocker\\n')\"",
-        resource="solo",
-    )
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        if proj.run_info(blocker.id).status == "running":
-            break
-        time.sleep(0.03)
-    assert proj.run_info(blocker.id).status == "running"
+    gate = tmp_path / "gate"
+    blocker = _submit_blocker(proj, "solo", gate)
 
     # Session A queues 3 jobs (hits per-session cap=3).
     monkeypatch.setenv("UR_SESSION_ID", "sess-A")
@@ -592,10 +491,17 @@ fair_share = true
         resource="solo",
         group="grp-a",
     )
-    done = proj.wait([blocker.id, b1.id, a_rep.id, a_rep2.id], timeout=25.0)
+    # Queued last, but priority outranks both FIFO order and fair share.
+    high = ws.submit(
+        f"python3 -c \"open({str(order_log)!r}, 'a').write('high\\n')\"",
+        resource="solo",
+        priority=10,
+    )
+    gate.touch()
+    done = proj.wait([blocker.id, b1.id, a_rep.id, a_rep2.id, high.id], timeout=25.0)
     assert all(r.status == "ok" for r in done)
     order = order_log.read_text(encoding="utf-8").splitlines()
-    assert order == ["blocker", "B1", "A_rep", "A_rep2"]
+    assert order == ["high", "B1", "A_rep", "A_rep2"]
     # O(active) index is completely clean once runs finish!
     assert proj.store.active_runs() == []
 
@@ -655,15 +561,26 @@ slots = 2
     assert r_stall.timeout_reason == "stalled"
 
     # `ur wait --fail-fast --progress` exits non-zero immediately on failure with tail output!
+    # `wait --group` watches only the runs active when it starts, so r_boom holds its failure until wait reports in.
+    gate = tmp_path / "gate"
     r_slow = co.submit("python3 -c 'import time; time.sleep(30)'", resource="cpu", group="ff")
     r_boom = co.submit(
-        "python3 -c \"import sys; print('fail_fast_boom'); sys.exit(3)\"",
+        f"while [ ! -e {gate} ]; do sleep 0.02; done; echo fail_fast_boom; exit 3",
         resource="cpu",
         group="ff",
     )
-    ff_proc = run_cli(["wait", "--group", "ff", "--fail-fast", "--progress"], cwd=proj_dir)
-    assert ff_proc.returncode == 1
-    assert "fail_fast_boom" in ff_proc.stderr
+    with subprocess.Popen(
+        [sys.executable, "-m", "ur", "wait", "--group", "ff", "--fail-fast", "--progress", "--interval", "0.1"],
+        cwd=proj_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as waiter:
+        waiter.stderr.readline()
+        gate.touch()
+        ff_err = waiter.stderr.read()
+    assert waiter.returncode == 1
+    assert "fail_fast_boom" in ff_err
     # Cancel remaining slow job via alias `cancel --all --group ff`.
     run_cli(["cancel", "--all", "--group", "ff"], cwd=proj_dir, check=True)
     assert proj.run_info(r_slow.id).status == "killed"

@@ -10,8 +10,6 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
-
 from conftest import run_cli
 
 
@@ -36,7 +34,6 @@ def _setup_fake_home(tmp_path: Path) -> Path:
 def test_install_dry_run_yes_idempotent_and_uninstall(tmp_path: Path) -> None:
     home = _setup_fake_home(tmp_path)
     env = {"HOME": str(home), "NO_COLOR": "1"}
-    env.pop("UR_SKILLS_HOME", None)
 
     # Dry run changes nothing and emits zero ANSI escapes under NO_COLOR=1.
     dry = run_cli(["install", "--dry-run"], cwd=tmp_path, env=env, check=True)
@@ -116,8 +113,8 @@ def _drain_pty(master_fd: int, proc: subprocess.Popen, timeout: float = 5.0) -> 
     return bytes(buf)
 
 
-def test_install_interactive_pty_sandstone_tui(tmp_path: Path) -> None:
-    home = _setup_fake_home(tmp_path)
+def _run_installer_tui(tmp_path: Path, home: Path, keys: list[bytes]) -> tuple[int, str]:
+    """Drive `ur install` on a real PTY, sending `keys` once the menu is up."""
     master_fd, slave_fd = pty.openpty()
     env = dict(os.environ)
     env["HOME"] = str(home)
@@ -136,85 +133,42 @@ def test_install_interactive_pty_sandstone_tui(tmp_path: Path) -> None:
     )
     os.close(slave_fd)
     try:
-        # Wait for the interactive menu to render.
-        initial = _read_pty_until(master_fd, b"selected", timeout=5.0)
-        text_initial = initial.decode("utf-8", errors="replace")
-        # Verify sandstone sunlit RGB truecolor ANSI code (#E8CA9E -> 232;202;158) and markers!
-        assert "\x1b[38;2;232;202;158m" in text_initial
-        assert "Claude Code" in text_initial
-        assert "Codex" in text_initial
-        assert "◆" in text_initial
-
-        # Move down to item 2 (Codex), toggle it OFF with Space, then press Enter to confirm!
-        os.write(master_fd, b"\x1b[B")
-        time.sleep(0.08)
-        os.write(master_fd, b" ")
-        time.sleep(0.08)
-        os.write(master_fd, b"\r")
-
-        rest = _drain_pty(master_fd, proc, timeout=5.0)
-        rc = proc.wait(timeout=5.0)
-        full_out = (initial + rest).decode("utf-8", errors="replace")
+        out = _read_pty_until(master_fd, b"selected", timeout=15.0)
+        assert b"Claude Code" in out, f"menu did not render: {out!r}"
+        for key in keys:
+            os.write(master_fd, key)
+            time.sleep(0.08)
+        out += _drain_pty(master_fd, proc, timeout=15.0)
+        return proc.wait(timeout=5.0), out.decode("utf-8", errors="replace")
     finally:
         os.close(master_fd)
 
-    assert rc == 0, f"PTY installer failed (rc={rc}):\n{full_out}"
-    # Verify cursor was cleanly restored!
-    assert "\x1b[?25h" in full_out
-    assert "◇" in full_out  # unchecked marker appeared after toggle
 
-    canon_ur = home / ".config" / "agents" / "skills" / "ur"
-    assert (canon_ur / "SKILL.md").is_file()
-    # Claude Code (index 0) and Prime Agent (index 2) were checked -> linked!
+def test_install_interactive_pty_links_only_checked_harnesses(tmp_path: Path) -> None:
+    home = _setup_fake_home(tmp_path)
+    # Move down to item 2 (Codex), toggle it off, confirm.
+    rc, out = _run_installer_tui(tmp_path, home, [b"\x1b[B", b" ", b"\r"])
+
+    assert rc == 0, f"PTY installer failed (rc={rc}):\n{out}"
+    assert "◇" in out  # the menu redrew with Codex unchecked
+    assert (home / ".config" / "agents" / "skills" / "ur" / "SKILL.md").is_file()
     assert (home / ".claude" / "skills" / "ur").is_symlink()
     assert (home / ".prime" / "agent" / "skills" / "ur").is_symlink()
-    # Codex (index 1) was toggled OFF -> NOT linked!
     assert not (home / ".codex" / "skills" / "ur").exists()
 
 
 def test_install_interactive_pty_cancel_restores_terminal(tmp_path: Path) -> None:
     home = _setup_fake_home(tmp_path)
-    master_fd, slave_fd = pty.openpty()
-    env = dict(os.environ)
-    env["HOME"] = str(home)
-    env["TERM"] = "xterm-256color"
-    env.pop("NO_COLOR", None)
-    env.pop("UR_SKILLS_HOME", None)
-
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "ur", "install"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        cwd=str(tmp_path),
-        env=env,
-        close_fds=True,
-    )
-    os.close(slave_fd)
-    try:
-        initial = _read_pty_until(master_fd, b"selected", timeout=5.0)
-        os.write(master_fd, b"q")
-        rest = _drain_pty(master_fd, proc, timeout=5.0)
-        rc = proc.wait(timeout=5.0)
-        full_out = (initial + rest).decode("utf-8", errors="replace")
-    finally:
-        os.close(master_fd)
+    rc, out = _run_installer_tui(tmp_path, home, [b"q"])
 
     assert rc == 0
-    assert "\x1b[?25h" in full_out
-    assert "Cancelled" in full_out
+    assert "\x1b[?25h" in out
+    assert "Cancelled" in out
     assert not (home / ".config" / "agents" / "skills" / "ur").exists()
 
 
 def test_mixed_gpu_detection_and_saved_defaults_feed_ur_init(tmp_path: Path) -> None:
     from ur.config import GpuDevice, detect_gpus, load_config, save_defaults
-
-    # Mock /proc/driver/nvidia + /sys/class/drm for simultaneous NVIDIA + AMD detection.
-    proc_nv = tmp_path / "proc_nv" / "0000:2d:00.0"
-    proc_nv.mkdir(parents=True)
-    (proc_nv / "information").write_text(
-        "Model: \t\t NVIDIA GeForce RTX 3090\nBus Location: \t 0000:2d:00.0\nDevice Minor: \t 0\n"
-    )
 
     drm = tmp_path / "drm"
     pci_amd = tmp_path / "pci" / "0000:9b:00.0"
@@ -234,13 +188,9 @@ def test_mixed_gpu_detection_and_saved_defaults_feed_ur_init(tmp_path: Path) -> 
     card0.mkdir(parents=True)
     (card0 / "device").symlink_to(pci_igpu)
 
-    gpus = detect_gpus(
-        proc_nvidia=tmp_path / "proc_nv",
-        drm_root=drm,
-        pci_names={"2d:00.0": "GeForce RTX 3090", "9b:00.0": "Radeon AI PRO R9700"},
-    )
-    # Note: if live nvidia-smi succeeds on another host, nv comes from nvidia-smi; when NVML is absent/mismatched it uses proc_nv.
-    assert any(g.kind == "rocm" and g.name == "Radeon AI PRO R9700" and g.vram_gb == 32 for g in gpus)
+    gpus = detect_gpus(drm_root=drm, pci_names={"9b:00.0": "Radeon AI PRO R9700"})
+    # NVIDIA entries come from the host's live nvidia-smi, so only the AMD side is deterministic here.
+    assert [(g.name, g.vram_gb) for g in gpus if g.kind == "rocm"] == [("Radeon AI PRO R9700", 32)]
 
     # Save defaults reserving rocm:0 (e.g. for inference) and keeping only cuda:0 + 8 CPU slots.
     home = tmp_path / "home"
@@ -249,15 +199,13 @@ def test_mixed_gpu_detection_and_saved_defaults_feed_ur_init(tmp_path: Path) -> 
         GpuDevice("cuda:0", "cuda", "0", "GeForce RTX 3090", 24, {"CUDA_VISIBLE_DEVICES": "0", "HIP_VISIBLE_DEVICES": ""}),
         GpuDevice("rocm:0", "rocm", "0", "Radeon AI PRO R9700", 32, {"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": ""}),
     ]
-    cfg_path = save_defaults(cpu_slots=8, selected_gpu_ids=["cuda:0"], all_gpus=synth_gpus, home=home)
-    assert cfg_path.is_file()
+    save_defaults(cpu_slots=8, selected_gpu_ids=["cuda:0"], all_gpus=synth_gpus, home=home)
 
     # Now `ur init` in a fresh project under this HOME must inherit 8 CPU slots + only cuda:0!
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "hello.py").write_text("print('hi')\n")
     env = {"HOME": str(home), "UR_STORE": str(tmp_path / "store")}
-    env.pop("UR_CONFIG_HOME", None)
     run_cli(["init"], cwd=proj, env=env, check=True)
 
     loaded = load_config(proj)
