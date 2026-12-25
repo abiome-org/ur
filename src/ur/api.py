@@ -330,7 +330,10 @@ class Checkout:
     def _snapshot_tree(self, mounts: dict[str, str] | None = None) -> str:
         m = self.project.snapshot_matcher(mounts if mounts is not None else self.mounts)
         ws_cfg = self.project.cfg.workspace
-        return self.project.store.snapshot(self.path, m, ws_cfg.max_file_mb, ws_cfg.max_total_mb)
+        store = self.project.store
+        return store.snapshot(
+            self.path, m, ws_cfg.max_file_mb, ws_cfg.max_total_mb, blob_cache=store.ws_blobs_path(self.id)
+        )
 
     def dirty_files(self) -> list[tuple[str, str]]:
         meta = self._meta()

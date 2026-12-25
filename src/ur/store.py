@@ -17,6 +17,7 @@ External store layout (lock-free across parallel workers):
     ws/<wid>/                   isolated workspace checkouts (contain .ur-workspace)
     meta/<cid>.json             checkout metadata (`_root`, `wt-<hash>`, or `<wid>`)
     meta/<cid>.lock             per-checkout lock
+    meta/<cid>.blobs            file signature -> git blob from the last snapshot (safe to delete)
     tmp/<rid>/                  ephemeral run checkouts
 """
 
@@ -25,8 +26,10 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import subprocess
 import tempfile
+import time
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -37,6 +40,10 @@ NODE_ID = re.compile(r"^n\d+$")
 RUN_ID = re.compile(r"^r\d+$")
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+# A file changed this recently could change again without its timestamps moving, so its blob isn't reused.
+# Two seconds covers the coarsest filesystem timestamps.
+SETTLE_NS = 2_000_000_000
 
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "ur",
@@ -109,6 +116,9 @@ class Store:
 
     def ws_meta_path(self, wid: str) -> Path:
         return self.root / "meta" / f"{wid}.json"
+
+    def ws_blobs_path(self, wid: str) -> Path:
+        return self.root / "meta" / f"{wid}.blobs"
 
     def ws_lock(self, wid: str) -> AbstractContextManager[None]:
         return locked(self.root / "meta" / f"{wid}.lock")
@@ -197,22 +207,34 @@ class Store:
             raise UrError(f"git {args[0]} failed: {err.strip()}")
         return proc
 
-    def snapshot(self, src: Path, matcher: PathMatcher, max_file_mb: float, max_total_mb: float) -> str:
-        """Store src's files (minus excluded/shared/mounted) and return the git tree sha."""
+    def snapshot(
+        self,
+        src: Path,
+        matcher: PathMatcher,
+        max_file_mb: float,
+        max_total_mb: float,
+        blob_cache: Path | None = None,
+    ) -> str:
+        """Store src's files (minus excluded/shared/mounted) and return the git tree sha.
+
+        With `blob_cache`, files whose stat signature is unchanged since the last snapshot aren't read again.
+        """
         files = list_files(src, matcher)
+        looked_at = time.time_ns()
+        sigs: dict[str, list[int]] = {}
         too_big: list[str] = []
         total = 0
         for rel in files:
-            path = src / rel
-            if path.is_symlink():
-                continue
             try:
-                size = path.stat().st_size
+                st = os.lstat(f"{src}/{rel}")
             except FileNotFoundError:
                 continue
-            total += size
-            if size > max_file_mb * 1e6:
-                too_big.append(f"{rel} ({size / 1e6:.1f} MB)")
+            sigs[rel] = [st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            total += st.st_size
+            if st.st_size > max_file_mb * 1e6:
+                too_big.append(f"{rel} ({st.st_size / 1e6:.1f} MB)")
         if too_big:
             raise UrError(
                 f"Files exceed workspace.max_file_mb ({max_file_mb:g} MB). "
@@ -224,9 +246,37 @@ class Store:
                 f"Snapshot is {total / 1e6:.1f} MB, over workspace.max_total_mb ({max_total_mb:g} MB). "
                 "Exclude or share large data directories in .ur/config.toml."
             )
+        if blob_cache is None:
+            return self._write_tree(src, files, {})[0]
+
+        cached = read_json(blob_cache, default={})
+        reused = {rel: cached[rel]["blob"] for rel in files if rel in cached and cached[rel]["sig"] == sigs.get(rel)}
+        touched = (set(files) | set(cached)) - set(reused)
+        if any(rel.rsplit("/", 1)[-1] == ".gitattributes" for rel in touched):
+            reused = {}  # Attributes change how git stores other, untouched files.
+        try:
+            tree, blobs = self._write_tree(src, files, reused)
+        except UrError:
+            if not reused:
+                raise
+            # A manual `git gc` can prune blobs the cache still names.
+            tree, blobs = self._write_tree(src, files, {})
+        settled = {
+            rel: {"sig": sig, "blob": blobs[rel]}
+            for rel, sig in sigs.items()
+            if rel in blobs and max(sig[2], sig[3]) < looked_at - SETTLE_NS
+        }
+        if settled != cached:
+            write_json(blob_cache, settled, indent=None)
+        return tree
+
+    def _write_tree(self, src: Path, files: list[str], reused: dict[str, str]) -> tuple[str, dict[str, str]]:
+        """Write a tree of `files`, hashing those not in `reused`; return its sha and each path's `<mode> <blob>`."""
         with tempfile.TemporaryDirectory(dir=self.tmp()) as d:
             index = Path(d) / "index"
-            if files:
+            blobs = dict(reused)
+            changed = [rel for rel in files if rel not in reused]
+            if changed:
                 self.git(
                     "update-index",
                     "--add",
@@ -234,9 +284,21 @@ class Store:
                     "--stdin",
                     work_tree=src,
                     index=index,
-                    input="\0".join(files) + "\0",
+                    input="\0".join(changed) + "\0",
                 )
-            return self.git("write-tree", work_tree=src, index=index).stdout.strip()
+                for entry in self.git("ls-files", "-s", "-z", index=index).stdout.split("\0"):
+                    if entry:
+                        info, rel = entry.split("\t", 1)
+                        blobs[rel] = info.rsplit(" ", 1)[0]
+            if reused:
+                self.git(
+                    "update-index",
+                    "-z",
+                    "--index-info",
+                    index=index,
+                    input="".join(f"{blob}\t{rel}\0" for rel, blob in reused.items()),
+                )
+            return self.git("write-tree", index=index).stdout.strip(), blobs
 
     def commit(self, tree: str, parents: list[str] | None, message: str) -> str:
         args = ["commit-tree", tree, "-m", message]
@@ -472,6 +534,8 @@ class Store:
             force_rmtree(ws_dir)
         with contextlib.suppress(FileNotFoundError, OSError):
             self.ws_meta_path(wid).unlink()
+        with contextlib.suppress(FileNotFoundError, OSError):
+            self.ws_blobs_path(wid).unlink()
         with contextlib.suppress(FileNotFoundError, OSError):
             (self.root / "meta" / f"{wid}.lock").unlink()
 

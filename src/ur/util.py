@@ -133,14 +133,13 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> None:
+def write_json(path: Path, data: Any, *, indent: int | None = 2) -> None:
     """Write JSON atomically, so a reader never sees half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-            f.write("\n")
+            f.write(json.dumps(data, indent=indent, sort_keys=True) + "\n")
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -329,15 +328,16 @@ class PathMatcher:
 def list_files(root: Path, matcher: PathMatcher) -> list[str]:
     """Relative paths of the files and symlinks under root that matcher doesn't exclude."""
     out: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        rel_dir = Path(dirpath).relative_to(root).as_posix()
-        prefix = "" if rel_dir == "." else rel_dir + "/"
+    top = str(root)
+    for dirpath, dirnames, filenames in os.walk(top):
+        rel_dir = dirpath[len(top) :].strip("/")
+        prefix = rel_dir + "/" if rel_dir else ""
         keep = []
         for name in dirnames:
             rel = prefix + name
             if matcher.match(rel, True):
                 continue
-            if (Path(dirpath) / name).is_symlink():
+            if os.path.islink(f"{dirpath}/{name}"):
                 out.append(rel)
                 continue
             keep.append(name)
