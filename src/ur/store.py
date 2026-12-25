@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .metrics import lookup_metric
-from .util import PathMatcher, UrError, force_rmtree, id_sort_key, list_files, locked, now, read_json, write_json
+from .util import PathMatcher, UrError, force_rmtree, id_sort_key, list_files, locked, read_json, write_json
 
 NODE_ID = re.compile(r"^n\d+$")
 RUN_ID = re.compile(r"^r\d+$")
@@ -68,8 +68,6 @@ _HISTORY_FIELDS = (
     "finished_at",
     "escaped_snapshot",
 )
-# Kills and slow artifact sealing can still touch a run just after it finishes.
-_HISTORY_SETTLE_S = 3600.0
 # Finished runs read one by one before the cache is rewritten.
 _HISTORY_BATCH = 32
 
@@ -493,17 +491,11 @@ class Store:
             if keys <= set(cache["metric_keys"]):
                 cached = cache["runs"]
             keys |= set(cache["metric_keys"])
-        settled_before = now() - _HISTORY_SETTLE_S
         finished: dict[str, dict[str, Any]] = {}
         out: list[dict[str, Any]] = []
         parsed = 0
         for rid in os.listdir(d):
             if not RUN_ID.match(rid):
-                continue
-            hit = cached.get(rid)
-            if hit is not None and float(hit["run"].get("finished_at") or now()) < settled_before:
-                finished[rid] = hit
-                out.append(hit["run"])
                 continue
             try:
                 st = os.stat(f"{d}/{rid}/run.json")
@@ -511,6 +503,7 @@ class Store:
                 continue
             # run.json is only ever replaced, so every version has its own inode.
             sig = [st.st_mtime_ns, st.st_size, st.st_ino]
+            hit = cached.get(rid)
             if hit is None or hit["sig"] != sig:
                 rec = read_json(self.run_json(rid))
                 if not isinstance(rec, dict) or not rec.get("id"):
