@@ -360,8 +360,6 @@ def _execute_in_slot(
             store.save_run(fresh)
         with contextlib.suppress(FileNotFoundError, OSError):
             store.heartbeat_path(rid).unlink()
-        if tmp_dir.exists():
-            force_rmtree(tmp_dir)
 
 
 def run_worker(store_root: Path, rid: str) -> int:
@@ -411,6 +409,10 @@ def run_worker(store_root: Path, rid: str) -> int:
         _execute_in_slot(store, cfg, rid, slot_idx, base_env, stop_flag)
     finally:
         pool.release_slot(slot_fd, store=store, resource=resource)
+        # Deleting a large checkout is slow, so let the next run have the slot first.
+        tmp_dir = store.run_tmp_dir(rid)
+        if tmp_dir.exists():
+            force_rmtree(tmp_dir)
     return 0
 
 
