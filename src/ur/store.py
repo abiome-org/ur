@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from contextlib import AbstractContextManager
@@ -39,6 +40,11 @@ NODE_ID = re.compile(r"^n\d+$")
 RUN_ID = re.compile(r"^r\d+$")
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+# Paths safe for `git hash-object --stdin-paths`, which reads one per line and unescapes quoted ones.
+# A worktree's `.git` file is left for `git update-index` to skip.
+_HASHABLE = re.compile(r'(?!")(?!(?:.*/)?\.git$)[^\x00-\x1f\x7f]+')
+_HASH_WORKERS = 16
 
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "ur",
@@ -225,17 +231,19 @@ class Store:
         files = list_files(src, matcher)
         too_big: list[str] = []
         total = 0
+        plain: list[str] = []
         for rel in files:
-            path = src / rel
-            if path.is_symlink():
-                continue
             try:
-                size = path.stat().st_size
+                st = os.lstat(f"{src}/{rel}")
             except FileNotFoundError:
                 continue
-            total += size
-            if size > max_file_mb * 1e6:
-                too_big.append(f"{rel} ({size / 1e6:.1f} MB)")
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            total += st.st_size
+            if st.st_size > max_file_mb * 1e6:
+                too_big.append(f"{rel} ({st.st_size / 1e6:.1f} MB)")
+            if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o111 and _HASHABLE.fullmatch(rel):
+                plain.append(rel)
         if too_big:
             raise UrError(
                 f"Files exceed workspace.max_file_mb ({max_file_mb:g} MB). "
@@ -247,9 +255,31 @@ class Store:
                 f"Snapshot is {total / 1e6:.1f} MB, over workspace.max_total_mb ({max_total_mb:g} MB). "
                 "Exclude or share large data directories in .ur/config.toml."
             )
+        workers = min(_HASH_WORKERS, os.cpu_count() or 1, 1 + len(plain) // 200 + total // 8_000_000)
+        if workers > 1:
+            # If git refuses any path here, the one-process route below handles it or reports why.
+            with contextlib.suppress(UrError):
+                return self._write_tree(src, files, self._hash_files(src, plain, workers))
+        return self._write_tree(src, files, {})
+
+    def _hash_files(self, src: Path, files: list[str], workers: int) -> dict[str, str]:
+        """Store the contents of regular files using several git processes; return each one's blob id."""
+        from concurrent.futures import ThreadPoolExecutor  # Slow to import, and most snapshots are too small.
+
+        def store_chunk(chunk: list[str]) -> list[tuple[str, str]]:
+            out = self.git("hash-object", "-w", "--stdin-paths", work_tree=src, input="\n".join(chunk) + "\n").stdout
+            return list(zip(chunk, out.split(), strict=True))
+
+        chunks = [files[i::workers] for i in range(workers) if files[i::workers]]
+        with ThreadPoolExecutor(workers) as threads:
+            return {rel: blob for pairs in threads.map(store_chunk, chunks) for rel, blob in pairs}
+
+    def _write_tree(self, src: Path, files: list[str], hashed: dict[str, str]) -> str:
+        """Write a git tree of `files`, taking the blobs of non-executable ones in `hashed` as already stored."""
         with tempfile.TemporaryDirectory(dir=self.tmp()) as d:
             index = Path(d) / "index"
-            if files:
+            rest = [rel for rel in files if rel not in hashed]
+            if rest:
                 self.git(
                     "update-index",
                     "--add",
@@ -257,8 +287,11 @@ class Store:
                     "--stdin",
                     work_tree=src,
                     index=index,
-                    input="\0".join(files) + "\0",
+                    input="\0".join(rest) + "\0",
                 )
+            if hashed:
+                entries = "".join(f"100644 {blob}\t{rel}\0" for rel, blob in hashed.items())
+                self.git("update-index", "-z", "--index-info", index=index, input=entries)
             return self.git("write-tree", work_tree=src, index=index).stdout.strip()
 
     def commit(self, tree: str, parents: list[str] | None, message: str) -> str:
