@@ -549,9 +549,8 @@ class Checkout:
         meta = self._meta()
         head_node = self.project.node(meta["head"])
         dirty = [p for _, p in self.dirty_files()]
-        ws_runs = self.runs()
-        active_runs = [r.to_dict() for r in ws_runs if r.status in pool.ACTIVE_STATUSES]
-        recent_runs = [r.to_dict() for r in ws_runs[-5:]]
+        active_runs = [r.to_dict() for r in self.project.active_runs(workspace=self)]
+        recent_runs = [r.to_dict() for r in self.project.runs(workspace=self, limit=5)]
         return {
             "scope": "workspace" if self.kind == "workspace" else self.kind,
             "workspace": self.id,
@@ -1083,15 +1082,19 @@ class Project:
         kind: str | None = None,
         session_id: str | None = None,
         active_only: bool = False,
+        limit: int | None = None,
     ) -> list[Run]:
+        """Runs matching every filter, oldest first; `limit` keeps the newest N."""
         nid = node.id if isinstance(node, Node) else node
         wid = workspace.id if isinstance(workspace, Checkout) else workspace
         if active_only:
             recs = [self.store.load_run(e["id"]) for e in pool.reconcile_active(self.store, resource=resource)]
         else:
-            recs = pool.reconcile_runs(self.store, resource=resource)
-        out: list[Run] = []
+            recs = pool.reconcile_history(self.store)
+        rids: list[str] = []
         for rec in recs:
+            if resource is not None and rec.get("resource") != resource:
+                continue
             if nid is not None and rec.get("node") != nid:
                 continue
             if status is not None and rec.get("status") != status:
@@ -1104,8 +1107,10 @@ class Project:
                 continue
             if session_id is not None and str((rec.get("agent") or {}).get("session_id") or "") != session_id:
                 continue
-            out.append(Run.from_dict(rec, store=self.store))
-        return out
+            rids.append(rec["id"])
+        if limit is not None and limit > 0:
+            rids = rids[-limit:]
+        return [Run.from_dict(self.store.load_run(rid), store=self.store) for rid in rids]
 
     def wait(
         self,
@@ -1157,7 +1162,9 @@ class Project:
         nodes_in: set[str] | None = None
         if stale:
             all_nodes = self.store.all_nodes()
-            fr = frontier_mod.compute_frontier(all_nodes, self.store.all_runs(), self.cfg)
+            fr = frontier_mod.compute_frontier(
+                all_nodes, self.store.run_history(self.cfg.objective.metrics), self.cfg
+            )
             nodes_in = frontier_mod.find_stale_nodes(all_nodes, frontier_ids={e.node_id for e in fr.frontier})
             if not nodes_in:
                 return []
@@ -1198,7 +1205,7 @@ class Project:
         """Compute Pareto frontier, baseline deltas, plateau stats, and scaling/control inversions."""
         return frontier_mod.compute_frontier(
             self.store.all_nodes(),
-            self.store.all_runs(),
+            self.store.run_history(metrics_override or self.cfg.objective.metrics),
             self.cfg,
             directions_override=metrics_override,
         )

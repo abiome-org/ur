@@ -215,16 +215,12 @@ def reconcile_active(store: Store, *, resource: str | None = None) -> list[dict[
     return live
 
 
-def reconcile_runs(store: Store, *, resource: str | None = None) -> list[dict[str, Any]]:
-    runs = store.all_runs()
-    out: list[dict[str, Any]] = []
-    for run in runs:
-        if resource is not None and run.get("resource") != resource:
-            continue
-        if run.get("status") in ACTIVE_STATUSES:
-            run = reconcile_run(store, run)
-        out.append(run)
-    return out
+def reconcile_history(store: Store) -> list[dict[str, Any]]:
+    """`Store.run_history` with active runs replaced by their reconciled full records."""
+    return [
+        reconcile_run(store, store.load_run(run["id"])) if run.get("status") in ACTIVE_STATUSES else run
+        for run in store.run_history()
+    ]
 
 
 def resource_occupancy(store: Store, cfg: Config) -> dict[str, dict[str, int]]:

@@ -12,6 +12,7 @@ External store layout (lock-free across parallel workers):
         run.log                 combined stdout/stderr log
         heartbeat.json          live execution heartbeat (ts, rss_mb, log_bytes, last_line)
         artifacts/              output artifacts (read-only after run completes)
+    history.json                light records of finished runs (cache, safe to delete)
     slots/<resource>/<idx>.lock kernel fcntl.flock slot files
     slots/<resource>/notify     lightweight mtime wakeup hint on slot release
     ws/<wid>/                   isolated workspace checkouts (contain .ur-workspace)
@@ -31,6 +32,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
+from .metrics import lookup_metric
 from .util import PathMatcher, UrError, force_rmtree, id_sort_key, list_files, locked, read_json, write_json
 
 NODE_ID = re.compile(r"^n\d+$")
@@ -47,6 +49,27 @@ _GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_TERMINAL_PROMPT": "0",
 }
+
+# What filtering, `ur pulse`, the frontier and gc read from a run. Full records can hold megabytes of metrics.
+_HISTORY_FIELDS = (
+    "id",
+    "node",
+    "workspace",
+    "resource",
+    "status",
+    "kind",
+    "group",
+    "coords",
+    "invariants",
+    "mounts",
+    "wall_s",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "escaped_snapshot",
+)
+# Finished runs read one by one before the cache is rewritten.
+_HISTORY_BATCH = 32
 
 
 class Store:
@@ -454,6 +477,58 @@ class Store:
                 runs.append(data)
         runs.sort(key=lambda r: id_sort_key(r["id"]))
         return runs
+
+    def run_history(self, metric_keys: dict[str, str] | None = None) -> list[dict[str, Any]]:
+        """A light record of every run, in id order: `_HISTORY_FIELDS`, who ran it, and the numeric `metric_keys`."""
+        d = self.runs_dir()
+        if not d.is_dir():
+            return []
+        path = self.root / "history.json"
+        cache = read_json(path, default={})
+        keys = set(metric_keys or ())
+        cached: dict[str, dict[str, Any]] = {}
+        if cache.get("fields") == list(_HISTORY_FIELDS):
+            if keys <= set(cache["metric_keys"]):
+                cached = cache["runs"]
+            keys |= set(cache["metric_keys"])
+        finished: dict[str, dict[str, Any]] = {}
+        out: list[dict[str, Any]] = []
+        parsed = 0
+        for rid in os.listdir(d):
+            if not RUN_ID.match(rid):
+                continue
+            try:
+                st = os.stat(f"{d}/{rid}/run.json")
+            except OSError:
+                continue
+            # run.json is only ever replaced, so every version has its own inode.
+            sig = [st.st_mtime_ns, st.st_size, st.st_ino]
+            hit = cached.get(rid)
+            if hit is None or hit["sig"] != sig:
+                rec = read_json(self.run_json(rid))
+                if not isinstance(rec, dict) or not rec.get("id"):
+                    continue
+                run = {k: rec[k] for k in _HISTORY_FIELDS if k in rec}
+                metrics = rec.get("metrics") or {}
+                agent = rec.get("agent") or {}
+                found = {k: lookup_metric(metrics, k)[1] for k in keys}
+                run["metrics"] = {
+                    k: v for k, v in found.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                run["has_metrics"] = bool(metrics)
+                run["agent"] = {k: agent.get(k) for k in ("harness", "session_id", "model")}
+                hit = {"sig": sig, "run": run}
+                parsed += 1
+            if hit["run"].get("status") not in ("queued", "running"):
+                finished[rid] = hit
+            out.append(hit["run"])
+        if parsed > _HISTORY_BATCH:
+            with contextlib.suppress(OSError):  # The store may be read-only.
+                write_json(
+                    path, {"fields": _HISTORY_FIELDS, "metric_keys": sorted(keys), "runs": finished}, indent=None
+                )
+        out.sort(key=lambda r: id_sort_key(r["id"]))
+        return out
 
     # Checkout & workspace records.
 

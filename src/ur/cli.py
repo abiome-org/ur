@@ -419,9 +419,9 @@ def cmd_log(args: argparse.Namespace) -> int:
 
     if args.limit is not None and args.limit > 0:
         nodes = nodes[-args.limit :]
-    runs_by_node: dict[str, list[Run]] = {}
-    for r in proj.runs():
-        runs_by_node.setdefault(r.node, []).append(r)
+    runs_by_node: dict[str, list[dict[str, Any]]] = {}
+    for r in pool.reconcile_history(proj.store):
+        runs_by_node.setdefault(r["node"], []).append(r)
 
     if args.json:
         payload = []
@@ -429,7 +429,7 @@ def cmd_log(args: argparse.Namespace) -> int:
             d = n.to_dict()
             nruns = runs_by_node.get(n.id, [])
             if nruns:
-                latest = nruns[-1]
+                latest = Run.from_dict(proj.store.load_run(nruns[-1]["id"]))
                 d["latest_run"] = {
                     "id": latest.id,
                     "status": latest.status,
@@ -448,8 +448,8 @@ def cmd_log(args: argparse.Namespace) -> int:
         metrics_txt = ""
         inv_bad = bool(n.checks and not invariants_ok(n.checks))
         if nruns:
-            ok_runs = [r for r in nruns if r.status == "ok" and r.metrics]
-            chosen = ok_runs[-1] if ok_runs else nruns[-1]
+            ok_runs = [r for r in nruns if r["status"] == "ok" and r.get("has_metrics", r.get("metrics"))]
+            chosen = Run.from_dict(proj.store.load_run((ok_runs or nruns)[-1]["id"]))
             if chosen.invariants and not invariants_ok(chosen.invariants):
                 inv_bad = True
             if chosen.metrics:
@@ -737,9 +737,8 @@ def cmd_jobs(args: argparse.Namespace) -> int:
         kind=args.kind,
         session_id=args.session,
         active_only=args.active,
+        limit=args.limit,
     )
-    if args.limit is not None and args.limit > 0:
-        runs = runs[-args.limit :]
     if args.json:
         print(json.dumps([r.to_dict() for r in runs], indent=2))
         return 0
